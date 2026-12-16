@@ -1,0 +1,96 @@
+name: Build LiteFreeze APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: '自定义版本号（留空则自动按 Tag 或提交数生成）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Resolve Version
+        id: ver
+        run: |
+          REV=$(git rev-list --count HEAD)
+          SHA=$(git rev-parse --short=7 HEAD)
+          if [ -n "${{ inputs.version_name }}" ]; then
+            VNAME="${{ inputs.version_name }}"
+            VNAME="${VNAME#v}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VNAME="${GITHUB_REF#refs/tags/v}"
+          else
+            VNAME="1.0.0.r${REV}.${SHA}"
+          fi
+          echo "code=${REV}" >> "$GITHUB_OUTPUT"
+          echo "name=${VNAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Signed Release APK
+        id: build
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            printf '%s' "$KS_B64" | base64 --decode > "${RUNNER_TEMP}/release.jks"
+            export KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+          fi
+
+          gradle :app:assembleRelease \
+            -PappVersionCode="${{ steps.ver.outputs.code }}" \
+            -PappVersionName="${{ steps.ver.outputs.name }}" \
+            --no-daemon
+
+          mkdir -p dist
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -n "$KS_B64" ]; then
+            OUT_APK="dist/LiteFreeze-v${{ steps.ver.outputs.name }}-release.apk"
+          else
+            OUT_APK="dist/LiteFreeze-v${{ steps.ver.outputs.name }}-unsigned.apk"
+          fi
+          cp "$RAW_APK" "$OUT_APK"
+          rm -f "${RUNNER_TEMP}/release.jks"
+          echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteFreeze-v${{ steps.ver.outputs.name }}
+          path: ${{ steps.build.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Create Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.build.outputs.apk_path }}
+          generate_release_notes: true

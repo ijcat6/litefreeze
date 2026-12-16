@@ -1,0 +1,2 @@
+-keep class com.github.litefreeze.AdminReceiver { *; }
+-keep class com.github.litefreeze.FreezeAllTileService { *; }
