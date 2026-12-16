@@ -336,12 +336,13 @@ class MainActivity : Activity() {
                             tag = Triple(cb, nameTv, pkgTv)
                         }
 
-                        @Suppress("UNCHECKED_CAST")
-                        val (cb, nameTv, pkgTv) = row.tag as Triple<CheckBox, TextView, TextView>
+               
+                        val triple = row.tag as Triple<*, *, *>
                         val item = getItem(position)
-                        cb.isChecked = managed.contains(item.packageName)
-                        nameTv.text = item.label
-                        pkgTv.text = item.packageName
+                        (triple.first as CheckBox).isChecked = managed.contains(item.packageName)
+                        (triple.second as TextView).text = item.label
+                        (triple.third as TextView).text = item.packageName
+
                         return row
                     }
                 }
