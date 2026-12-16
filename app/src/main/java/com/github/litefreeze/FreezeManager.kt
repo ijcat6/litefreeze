@@ -7,6 +7,10 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 enum class FreezeMode(val title: String, val shortName: String) {
     HIDE("隐藏（彻底屏蔽后台与图标）", "隐藏"),
@@ -30,8 +34,6 @@ data class AppEntry(
             isSuspended -> "已停用"
             else -> "运行中"
         }
-
-    fun effectiveMode(globalMode: FreezeMode): FreezeMode = modeOverride ?: globalMode
 }
 
 object FreezeManager {
@@ -42,10 +44,13 @@ object FreezeManager {
     private const val KEY_MANAGED = "managed_packages"
     private const val KEY_MODE = "freeze_mode"
     private const val KEY_CUSTOM_TAGS = "custom_tags"
+    private const val KEY_GRID_VIEW = "use_grid_view"
+    private const val KEY_CACHED_UNFROZEN = "cached_unfrozen_count"
+    private const val KEY_CACHED_IS_DO = "cached_is_device_owner"
 
     private val DEFAULT_TAGS = listOf("低频", "购物", "社交", "系统")
 
-    // 硬保护列表：禁止冻结极易导致非 Root 设备失控或无法救机的核心系统组件
+    // 硬保护列表：禁止冻结核心系统组件，防止非 Root 设备失控
     private val CORE_PROTECTED_PACKAGES = setOf(
         "android",
         "com.android.systemui",
@@ -56,6 +61,16 @@ object FreezeManager {
         "com.android.permissioncontroller",
         "com.google.android.permissioncontroller"
     )
+
+    // 共享单线程执行器：空闲 10 秒后自动销毁线程，确保后台零线程常驻
+    val ioExecutor: ExecutorService = ThreadPoolExecutor(
+        1, 1, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    @Volatile
+    private var managedCache: Set<String>? = null
 
     fun admin(context: Context): ComponentName =
         ComponentName(context.applicationContext, AdminReceiver::class.java)
@@ -78,8 +93,41 @@ object FreezeManager {
     fun isProtectedPackage(context: Context, pkg: String): Boolean =
         pkg == context.packageName || CORE_PROTECTED_PACKAGES.contains(pkg)
 
-    fun isDeviceOwner(context: Context): Boolean =
-        dpm(context).isDeviceOwnerApp(context.packageName)
+    fun isDeviceOwner(context: Context): Boolean {
+        val active = dpm(context).isDeviceOwnerApp(context.packageName)
+        val prefs = mainPrefs(context)
+        if (prefs.getBoolean(KEY_CACHED_IS_DO, !active) != active) {
+            prefs.edit().putBoolean(KEY_CACHED_IS_DO, active).apply()
+        }
+        return active
+    }
+
+    fun getCachedIsDeviceOwner(context: Context): Boolean {
+        val prefs = mainPrefs(context)
+        return if (prefs.contains(KEY_CACHED_IS_DO)) {
+            prefs.getBoolean(KEY_CACHED_IS_DO, false)
+        } else {
+            isDeviceOwner(context)
+        }
+    }
+
+    fun getCachedUnfrozenCount(context: Context): Int =
+        mainPrefs(context).getInt(KEY_CACHED_UNFROZEN, -1)
+
+    fun updateCachedUnfrozenCount(context: Context, count: Int) {
+        val safe = count.coerceAtLeast(0)
+        val prefs = mainPrefs(context)
+        if (prefs.getInt(KEY_CACHED_UNFROZEN, -1) != safe) {
+            prefs.edit().putInt(KEY_CACHED_UNFROZEN, safe).apply()
+        }
+    }
+
+    fun isGridView(context: Context): Boolean =
+        mainPrefs(context).getBoolean(KEY_GRID_VIEW, true)
+
+    fun setGridView(context: Context, grid: Boolean) {
+        mainPrefs(context).edit().putBoolean(KEY_GRID_VIEW, grid).apply()
+    }
 
     // ---------------- 全局与单应用冻结模式 ----------------
 
@@ -101,31 +149,26 @@ object FreezeManager {
     fun getEffectiveMode(context: Context, pkg: String): FreezeMode =
         getAppModeOverride(context, pkg) ?: getFreezeMode(context)
 
-    /**
-     * 设置单个应用的独立冻结模式（null 表示跟随全局默认）。
-     * 若该应用当前已处于冻结状态且生效模式发生变化，自动无缝切换冻结状态。
-     */
     fun setAppModeOverride(context: Context, pkg: String, mode: FreezeMode?): Boolean {
         val editor = modePrefs(context).edit()
-        if (mode == null) {
-            editor.remove(pkg)
-        } else {
-            editor.putString(pkg, mode.name)
-        }
+        if (mode == null) editor.remove(pkg) else editor.putString(pkg, mode.name)
         editor.apply()
 
-        if (!isDeviceOwner(context)) return true
+        val mgr = dpm(context)
+        if (!mgr.isDeviceOwnerApp(context.packageName)) return true
+        val comp = admin(context)
         val targetMode = mode ?: getFreezeMode(context)
-        val hidden = isHidden(context, pkg)
-        val suspended = isSuspended(context, pkg)
+
+        val hidden = runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false)
+        val suspended = if (hidden) false else runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false)
         if (!hidden && !suspended) return true
 
-        val alreadyMatches = (targetMode == FreezeMode.HIDE && hidden && !suspended) ||
-            (targetMode == FreezeMode.SUSPEND && suspended && !hidden)
+        val alreadyMatches = (targetMode == FreezeMode.HIDE && hidden) ||
+            (targetMode == FreezeMode.SUSPEND && suspended)
         if (alreadyMatches) return true
 
-        unfreeze(context, pkg)
-        return freezeWithMode(context, pkg, targetMode)
+        unfreezeInternal(mgr, comp, pkg, hidden, suspended)
+        return freezeWithMode(mgr, comp, pkg, targetMode)
     }
 
     // ---------------- 标签管理 ----------------
@@ -138,9 +181,8 @@ object FreezeManager {
         } else {
             result.addAll(saved.filter { it.isNotBlank() })
         }
-        val managed = getManagedPackages(context)
         val tPrefs = tagPrefs(context)
-        for (pkg in managed) {
+        for (pkg in getManagedPackages(context)) {
             val t = tPrefs.getString(pkg, null)?.trim().orEmpty()
             if (t.isNotEmpty()) result.add(t)
         }
@@ -168,9 +210,7 @@ object FreezeManager {
         val tPrefs = tagPrefs(context)
         val editor = tPrefs.edit()
         for ((pkg, value) in tPrefs.all) {
-            if (value == oldTag) {
-                editor.putString(pkg, newTag)
-            }
+            if (value == oldTag) editor.putString(pkg, newTag)
         }
         editor.apply()
         return true
@@ -184,9 +224,7 @@ object FreezeManager {
         val tPrefs = tagPrefs(context)
         val editor = tPrefs.edit()
         for ((pkg, value) in tPrefs.all) {
-            if (value == tag) {
-                editor.remove(pkg)
-            }
+            if (value == tag) editor.remove(pkg)
         }
         editor.apply()
     }
@@ -206,13 +244,18 @@ object FreezeManager {
 
     // ---------------- 受管列表管理 ----------------
 
-    fun getManagedPackages(context: Context): Set<String> =
-        mainPrefs(context).getStringSet(KEY_MANAGED, emptySet())?.toSet() ?: emptySet()
+    fun getManagedPackages(context: Context): Set<String> {
+        managedCache?.let { return it }
+        val loaded = mainPrefs(context).getStringSet(KEY_MANAGED, emptySet())?.toSet() ?: emptySet()
+        managedCache = loaded
+        return loaded
+    }
 
     fun addManagedPackage(context: Context, pkg: String, defaultTag: String? = null) {
         if (isProtectedPackage(context, pkg)) return
         val next = getManagedPackages(context).toMutableSet()
         if (next.add(pkg)) {
+            managedCache = next
             mainPrefs(context).edit().putStringSet(KEY_MANAGED, next).apply()
         }
         if (!defaultTag.isNullOrBlank() && getAppTag(context, pkg).isEmpty()) {
@@ -221,39 +264,28 @@ object FreezeManager {
     }
 
     fun removeManagedPackage(context: Context, pkg: String) {
-        if (isDeviceOwner(context)) {
-            unfreeze(context, pkg)
+        val mgr = dpm(context)
+        if (mgr.isDeviceOwnerApp(context.packageName)) {
+            val comp = admin(context)
+            unfreezeInternal(mgr, comp, pkg, checkHidden = true, checkSuspended = true)
         }
         val next = getManagedPackages(context).toMutableSet()
         if (next.remove(pkg)) {
+            managedCache = next
             mainPrefs(context).edit().putStringSet(KEY_MANAGED, next).apply()
         }
         modePrefs(context).edit().remove(pkg).apply()
         tagPrefs(context).edit().remove(pkg).apply()
     }
 
-    // ---------------- 冻结 / 解冻执行 ----------------
+    // ---------------- 冻结 / 解冻核心（最小 IPC） ----------------
 
-    fun isHidden(context: Context, pkg: String): Boolean {
-        if (!isDeviceOwner(context)) return false
-        return runCatching { dpm(context).isApplicationHidden(admin(context), pkg) }.getOrDefault(false)
-    }
-
-    fun isSuspended(context: Context, pkg: String): Boolean {
-        if (!isDeviceOwner(context)) return false
-        return runCatching { dpm(context).isPackageSuspended(admin(context), pkg) }.getOrDefault(false)
-    }
-
-    fun isFrozen(context: Context, pkg: String): Boolean =
-        isHidden(context, pkg) || isSuspended(context, pkg)
-
-    fun freeze(context: Context, pkg: String): Boolean =
-        freezeWithMode(context, pkg, getEffectiveMode(context, pkg))
-
-    private fun freezeWithMode(context: Context, pkg: String, mode: FreezeMode): Boolean {
-        if (!isDeviceOwner(context) || isProtectedPackage(context, pkg)) return false
-        val mgr = dpm(context)
-        val comp = admin(context)
+    private fun freezeWithMode(
+        mgr: DevicePolicyManager,
+        comp: ComponentName,
+        pkg: String,
+        mode: FreezeMode
+    ): Boolean {
         return when (mode) {
             FreezeMode.HIDE -> runCatching {
                 mgr.setApplicationHidden(comp, pkg, true)
@@ -264,15 +296,18 @@ object FreezeManager {
         }
     }
 
-    fun unfreeze(context: Context, pkg: String): Boolean {
-        if (!isDeviceOwner(context)) return false
-        val mgr = dpm(context)
-        val comp = admin(context)
+    private fun unfreezeInternal(
+        mgr: DevicePolicyManager,
+        comp: ComponentName,
+        pkg: String,
+        checkHidden: Boolean,
+        checkSuspended: Boolean
+    ): Boolean {
         var ok = true
-        if (isHidden(context, pkg)) {
+        if (checkHidden && runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false)) {
             ok = runCatching { mgr.setApplicationHidden(comp, pkg, false) }.getOrDefault(false) && ok
         }
-        if (isSuspended(context, pkg)) {
+        if (checkSuspended && runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false)) {
             ok = runCatching {
                 mgr.setPackagesSuspended(comp, arrayOf(pkg), false).isEmpty()
             }.getOrDefault(false) && ok
@@ -280,28 +315,98 @@ object FreezeManager {
         return ok
     }
 
+    fun freeze(context: Context, pkg: String): Boolean {
+        if (isProtectedPackage(context, pkg)) return false
+        val mgr = dpm(context)
+        if (!mgr.isDeviceOwnerApp(context.packageName)) return false
+        return freezeWithMode(mgr, admin(context), pkg, getEffectiveMode(context, pkg))
+    }
+
+    fun unfreeze(context: Context, pkg: String): Boolean {
+        val mgr = dpm(context)
+        if (!mgr.isDeviceOwnerApp(context.packageName)) return false
+        return unfreezeInternal(mgr, admin(context), pkg, checkHidden = true, checkSuspended = true)
+    }
+
+    /**
+     * 批量冻结：一次性校验 DO 权限；对停用模式目标合并为单次数组 IPC，降低系统唤醒开销。
+     */
     fun freezePackages(context: Context, packages: Collection<String>): Int {
-        if (!isDeviceOwner(context)) return 0
-        var count = 0
+        val mgr = dpm(context)
+        val isDo = mgr.isDeviceOwnerApp(context.packageName)
+        mainPrefs(context).edit().putBoolean(KEY_CACHED_IS_DO, isDo).apply()
+        if (!isDo) return 0
+
+        val comp = admin(context)
+        val globalMode = getFreezeMode(context)
+        val overrides = modePrefs(context).all
+
+        val suspendBatch = ArrayList<String>()
+        var frozenCount = 0
+
         for (pkg in packages) {
-            if (!isProtectedPackage(context, pkg) && !isFrozen(context, pkg) && freeze(context, pkg)) {
-                count++
+            if (isProtectedPackage(context, pkg)) continue
+            val hidden = runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false)
+            if (hidden) continue
+            val suspended = runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false)
+            if (suspended) continue
+
+            val mode = (overrides[pkg] as? String)
+                ?.let { runCatching { FreezeMode.valueOf(it) }.getOrNull() }
+                ?: globalMode
+
+            if (mode == FreezeMode.HIDE) {
+                if (runCatching { mgr.setApplicationHidden(comp, pkg, true) }.getOrDefault(false)) {
+                    frozenCount++
+                }
+            } else {
+                suspendBatch.add(pkg)
             }
         }
+
+        if (suspendBatch.isNotEmpty()) {
+            val failed = runCatching {
+                mgr.setPackagesSuspended(comp, suspendBatch.toTypedArray(), true).toSet()
+            }.getOrElse { suspendBatch.toSet() }
+            frozenCount += suspendBatch.count { it !in failed }
+        }
+        return frozenCount
+    }
+
+    fun freezeAllManaged(context: Context): Int {
+        val managed = getManagedPackages(context)
+        val count = freezePackages(context, managed)
+        // 全部冻结完后刷新精确剩余数（通常是 0）
+        val remaining = countUnfrozenFast(context, managed)
+        updateCachedUnfrozenCount(context, remaining)
         return count
     }
 
-    fun freezeAllManaged(context: Context): Int =
-        freezePackages(context, getManagedPackages(context))
-
-    fun countUnfrozenManaged(context: Context): Int {
-        if (!isDeviceOwner(context)) return 0
-        return getManagedPackages(context).count { !isFrozen(context, it) }
+    private fun countUnfrozenFast(context: Context, managed: Set<String>): Int {
+        val mgr = dpm(context)
+        if (!mgr.isDeviceOwnerApp(context.packageName)) return 0
+        val comp = admin(context)
+        var unfrozen = 0
+        for (pkg in managed) {
+            val hidden = runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false)
+            if (hidden) continue
+            val suspended = runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false)
+            if (!suspended) unfrozen++
+        }
+        return unfrozen
     }
 
     fun launchApp(context: Context, pkg: String): Boolean {
-        if (isFrozen(context, pkg)) {
-            unfreeze(context, pkg)
+        val mgr = dpm(context)
+        if (mgr.isDeviceOwnerApp(context.packageName)) {
+            val comp = admin(context)
+            val wasHidden = runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false)
+            val wasSuspended = if (wasHidden) false else runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false)
+            if (wasHidden || wasSuspended) {
+                unfreezeInternal(mgr, comp, pkg, wasHidden, wasSuspended)
+                val cached = getCachedUnfrozenCount(context)
+                if (cached >= 0) updateCachedUnfrozenCount(context, cached + 1)
+            }
         }
         val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -311,37 +416,78 @@ object FreezeManager {
         }.getOrDefault(false)
     }
 
-    // ---------------- 应用扫描 ----------------
+    // ---------------- 应用扫描（单包增量 + 全量） ----------------
+
+    @Suppress("DEPRECATION")
+    fun loadSingleEntry(context: Context, pkg: String): AppEntry? {
+        val pm = context.packageManager
+        val info = runCatching {
+            pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+        }.getOrNull() ?: return null
+
+        val mgr = dpm(context)
+        val isDo = mgr.isDeviceOwnerApp(context.packageName)
+        val comp = admin(context)
+        val hidden = if (isDo) runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false) else false
+        val suspended = if (isDo && !hidden) runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false) else false
+        val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
+        if (!installed && !hidden) return null
+
+        val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+        val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(pkg)
+        return AppEntry(
+            packageName = pkg,
+            label = label,
+            isSystem = isSystem,
+            isHidden = hidden,
+            isSuspended = suspended,
+            tag = getAppTag(context, pkg),
+            modeOverride = getAppModeOverride(context, pkg)
+        )
+    }
 
     @Suppress("DEPRECATION")
     fun loadManagedEntries(context: Context): List<AppEntry> {
         val pm = context.packageManager
+        val mgr = dpm(context)
+        val isDo = mgr.isDeviceOwnerApp(context.packageName)
+        mainPrefs(context).edit().putBoolean(KEY_CACHED_IS_DO, isDo).apply()
+
+        val comp = admin(context)
         val managed = getManagedPackages(context)
+        val allModes = modePrefs(context).all
+        val allTags = tagPrefs(context).all
+
         val result = ArrayList<AppEntry>(managed.size)
+        var unfrozenCount = 0
+
         for (pkg in managed) {
             val info = runCatching {
                 pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
             }.getOrNull() ?: continue
 
-            val hidden = isHidden(context, pkg)
-            val suspended = isSuspended(context, pkg)
+            val hidden = if (isDo) runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false) else false
+            // 已隐藏的应用无需再发第二次 Binder IPC 查询 suspended 状态
+            val suspended = if (isDo && !hidden) {
+                runCatching { mgr.isPackageSuspended(comp, pkg) }.getOrDefault(false)
+            } else {
+                false
+            }
             val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
             if (!installed && !hidden) continue
 
+            if (!hidden && !suspended) unfrozenCount++
+
             val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(pkg)
-            result.add(
-                AppEntry(
-                    packageName = pkg,
-                    label = label,
-                    isSystem = isSystem,
-                    isHidden = hidden,
-                    isSuspended = suspended,
-                    tag = getAppTag(context, pkg),
-                    modeOverride = getAppModeOverride(context, pkg)
-                )
-            )
+            val tag = (allTags[pkg] as? String)?.trim().orEmpty()
+            val modeOverride = (allModes[pkg] as? String)
+                ?.let { runCatching { FreezeMode.valueOf(it) }.getOrNull() }
+
+            result.add(AppEntry(pkg, label, isSystem, hidden, suspended, tag, modeOverride))
         }
+
+        updateCachedUnfrozenCount(context, unfrozenCount)
         return result.sortedWith(compareBy<AppEntry> { it.isFrozen }.thenBy { it.label.lowercase() })
     }
 
@@ -349,37 +495,38 @@ object FreezeManager {
     fun loadAllInstallableApps(context: Context): List<AppEntry> {
         val pm = context.packageManager
         val all = pm.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES)
+        val mgr = dpm(context)
+        val isDo = mgr.isDeviceOwnerApp(context.packageName)
+        val comp = admin(context)
+
         val result = ArrayList<AppEntry>(all.size)
         for (info in all) {
             val pkg = info.packageName
             if (isProtectedPackage(context, pkg)) continue
 
-            val hidden = isHidden(context, pkg)
             val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
+            // 已安装的应用在选包列表中无需查询 DPM 状态，大幅提速并省电
+            val hidden = if (!installed && isDo) {
+                runCatching { mgr.isApplicationHidden(comp, pkg) }.getOrDefault(false)
+            } else {
+                false
+            }
             if (!installed && !hidden) continue
 
             val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            val suspended = isSuspended(context, pkg)
             val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(pkg)
-            result.add(
-                AppEntry(
-                    packageName = pkg,
-                    label = label,
-                    isSystem = isSystem,
-                    isHidden = hidden,
-                    isSuspended = suspended,
-                    tag = getAppTag(context, pkg),
-                    modeOverride = getAppModeOverride(context, pkg)
-                )
-            )
+            result.add(AppEntry(pkg, label, isSystem, hidden, false, "", null))
         }
         return result.sortedBy { it.label.lowercase() }
     }
 
     @Suppress("DEPRECATION")
     fun clearDeviceOwnerSafely(context: Context): Boolean {
-        if (!isDeviceOwner(context)) return true
+        val mgr = dpm(context)
+        if (!mgr.isDeviceOwnerApp(context.packageName)) return true
+        val comp = admin(context)
         val pm = context.packageManager
+
         val allPkgs = mutableSetOf<String>()
         allPkgs.addAll(getManagedPackages(context))
         runCatching {
@@ -387,13 +534,18 @@ object FreezeManager {
                 .mapTo(allPkgs) { it.packageName }
         }
         for (pkg in allPkgs) {
-            if (isFrozen(context, pkg)) {
-                unfreeze(context, pkg)
-            }
+            unfreezeInternal(mgr, comp, pkg, checkHidden = true, checkSuspended = true)
         }
-        return runCatching {
-            dpm(context).clearDeviceOwnerApp(context.packageName)
-            !isDeviceOwner(context)
+        val cleared = runCatching {
+            mgr.clearDeviceOwnerApp(context.packageName)
+            !mgr.isDeviceOwnerApp(context.packageName)
         }.getOrDefault(false)
+        if (cleared) {
+            mainPrefs(context).edit()
+                .putBoolean(KEY_CACHED_IS_DO, false)
+                .putInt(KEY_CACHED_UNFROZEN, 0)
+                .apply()
+        }
+        return cleared
     }
 }
