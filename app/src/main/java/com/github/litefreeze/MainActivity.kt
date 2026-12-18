@@ -4,12 +4,14 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -36,15 +38,20 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import java.text.SimpleDateFormat
 import java.util.Collections
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val iconCache = LruCache<String, Drawable>(80)
+    private val iconCache = LruCache<String, Drawable>(100)
     private val loadingIcons = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val frozenColorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+    private val refreshGen = AtomicInteger(0)
 
     private lateinit var inactiveBanner: TextView
     private lateinit var tagScrollView: HorizontalScrollView
@@ -63,6 +70,12 @@ class MainActivity : Activity() {
     private var useGridView: Boolean = true
     private var isDeviceOwnerActive: Boolean = false
     private var viewToggleMenuItem: MenuItem? = null
+
+    private val mainIconRefreshRunnable = Runnable {
+        if (isUiAlive()) {
+            if (useGridView) gridAdapter.notifyDataSetChanged() else listAdapter.notifyDataSetChanged()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,7 +97,7 @@ class MainActivity : Activity() {
             )
         }
 
-        // 仅在未激活 DO 时展示红色提示，激活后完全隐藏省空间
+        // 仅未激活 DO 时显示红色激活提示，激活后彻底隐藏
         inactiveBanner = TextView(this).apply {
             setBackgroundColor(Color.parseColor("#B71C1C"))
             setTextColor(Color.WHITE)
@@ -92,25 +105,20 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             visibility = View.GONE
             setOnClickListener {
-                val cmd = FreezeManager.activateCommand(this@MainActivity)
-                getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("dpm", cmd))
+                copyToClipboard("dpm", FreezeManager.activateCommand(this@MainActivity))
                 Toast.makeText(this@MainActivity, "已复制激活命令", Toast.LENGTH_SHORT).show()
             }
         }
         contentCol.addView(
             inactiveBanner,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
-        // 紧凑型横向标签条（无分类标签时自动隐藏）
+        // 紧凑型标签条（无分类标签时自动隐藏）
         tagBarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(6), dp(10), dp(4))
+            setPadding(dp(8), dp(6), dp(8), dp(4))
         }
         tagScrollView = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -119,10 +127,7 @@ class MainActivity : Activity() {
         }
         contentCol.addView(
             tagScrollView,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
         emptyView = TextView(this).apply {
@@ -137,12 +142,12 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
-        // 4 列高密度图标网格（默认）
+        // 5 列高密度图标网格
         gridAdapter = GridAppAdapter()
         gridView = GridView(this).apply {
-            numColumns = 4
+            numColumns = GRID_COLUMNS
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
-            horizontalSpacing = dp(2)
+            horizontalSpacing = dp(1)
             verticalSpacing = dp(4)
             clipToPadding = false
             adapter = gridAdapter
@@ -159,7 +164,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
-        // 紧凑单行列表（可选切换）
+        // 紧凑单行列表（可随时切换）
         listAdapter = CompactListAdapter()
         listView = ListView(this).apply {
             clipToPadding = false
@@ -181,30 +186,32 @@ class MainActivity : Activity() {
 
         overlayRoot.addView(contentCol)
 
-        // 右下角单手悬浮冻结胶囊（不占顶部空间）
+        // 右下角单手悬浮冻结胶囊
         fabFreeze = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(18), dp(11), dp(18), dp(11))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             elevation = dp(4).toFloat()
             background = GradientDrawable().apply {
-                cornerRadius = dp(24).toFloat()
+                cornerRadius = dp(22).toFloat()
                 setColor(Color.parseColor("#1565C0"))
             }
             setOnClickListener { runFreezeCurrentScope() }
         }
-        val fabLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.END
-        ).apply {
-            rightMargin = dp(16)
-            bottomMargin = dp(16)
-        }
-        overlayRoot.addView(fabFreeze, fabLp)
+        overlayRoot.addView(
+            fabFreeze,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = dp(14)
+                bottomMargin = dp(14)
+            }
+        )
 
-        // 适配全面屏手势导航栏内边距
+        // 适配全面屏底部手势导航栏
         overlayRoot.setOnApplyWindowInsetsListener { _, insets ->
             val bottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 insets.getInsets(WindowInsets.Type.systemBars()).bottom
@@ -212,10 +219,10 @@ class MainActivity : Activity() {
                 @Suppress("DEPRECATION")
                 insets.systemWindowInsetBottom
             }
-            val listBottomPad = bottomInset + dp(72)
-            gridView.setPadding(dp(6), dp(6), dp(6), listBottomPad)
+            val listBottomPad = bottomInset + dp(70)
+            gridView.setPadding(dp(4), dp(4), dp(4), listBottomPad)
             listView.setPadding(0, 0, 0, listBottomPad)
-            (fabFreeze.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomInset + dp(16)
+            (fabFreeze.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomInset + dp(14)
             fabFreeze.requestLayout()
             insets
         }
@@ -228,6 +235,11 @@ class MainActivity : Activity() {
         refreshAllData()
     }
 
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         viewToggleMenuItem = menu.add(0, MENU_TOGGLE_VIEW, 0, if (useGridView) "列表" else "网格").apply {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
@@ -235,10 +247,11 @@ class MainActivity : Activity() {
         menu.add(0, MENU_ADD, 1, "+ 添加").apply {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
         }
-        menu.add(0, MENU_GLOBAL_MODE, 2, "全局默认模式")
-        menu.add(0, MENU_MANAGE_TAGS, 3, "管理标签")
-        menu.add(0, MENU_REFRESH, 4, "刷新状态")
-        menu.add(0, MENU_CLEAR_DO, 5, "安全解除设备所有者")
+        menu.add(0, MENU_BACKUP, 2, "导入 / 导出配置")
+        menu.add(0, MENU_GLOBAL_MODE, 3, "全局默认模式")
+        menu.add(0, MENU_MANAGE_TAGS, 4, "管理标签")
+        menu.add(0, MENU_REFRESH, 5, "刷新状态")
+        menu.add(0, MENU_CLEAR_DO, 6, "安全解除设备所有者")
         return true
     }
 
@@ -253,6 +266,10 @@ class MainActivity : Activity() {
             }
             MENU_ADD -> {
                 showAddAppsDialog()
+                true
+            }
+            MENU_BACKUP -> {
+                showConfigBackupDialog()
                 true
             }
             MENU_GLOBAL_MODE -> {
@@ -275,14 +292,29 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------- 数据刷新（全量 + 单包增量） ----------------
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_EXPORT_JSON -> exportConfigToUri(uri)
+            REQ_IMPORT_JSON -> importConfigFromUri(uri)
+        }
+    }
+
+    private fun isUiAlive(): Boolean = !isFinishing && !isDestroyed
+
+    // ---------------- 数据刷新（代次防抖 + 单包增量） ----------------
 
     private fun refreshAllData() {
+        val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val isDo = FreezeManager.isDeviceOwner(this)
             val loaded = FreezeManager.loadManagedEntries(this)
             mainHandler.post {
-                if (isFinishing) return@post
+                if (!isUiAlive() || gen != refreshGen.get()) return@post
                 isDeviceOwnerActive = isDo
                 allEntries = loaded
                 updateHeaderAndList()
@@ -290,14 +322,12 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * 单包增量刷新：避免点击单个应用后重扫整个列表带来的多余 Binder IPC
-     */
     private fun refreshSinglePackage(pkg: String) {
+        val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val updated = FreezeManager.loadSingleEntry(this, pkg)
             mainHandler.post {
-                if (isFinishing) return@post
+                if (!isUiAlive() || gen != refreshGen.get()) return@post
                 val next = allEntries.toMutableList()
                 val idx = next.indexOfFirst { it.packageName == pkg }
                 if (updated == null) {
@@ -351,7 +381,6 @@ class MainActivity : Activity() {
             selectedTag = TAG_ALL
         }
 
-        // 仅当存在分类标签时才展示标签栏，避免浪费顶部高度
         if (nonEmptyTags.isEmpty()) {
             tagScrollView.visibility = View.GONE
             selectedTag = TAG_ALL
@@ -420,8 +449,8 @@ class MainActivity : Activity() {
         val isSelected = (selectedTag == tagValue)
         return TextView(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(11), dp(4), dp(11), dp(4))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             if (isSelected) {
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
@@ -429,7 +458,7 @@ class MainActivity : Activity() {
                 setTextColor(resolvePrimaryTextColor())
             }
             background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
+                cornerRadius = dp(13).toFloat()
                 setColor(
                     if (isSelected) Color.parseColor("#1565C0")
                     else Color.parseColor("#22888888")
@@ -448,7 +477,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------- 操作交互 ----------------
+    // ---------------- 应用操作 ----------------
 
     private fun onAppTapped(item: AppEntry) {
         if (!isDeviceOwnerActive && item.isFrozen) {
@@ -458,6 +487,7 @@ class MainActivity : Activity() {
         FreezeManager.ioExecutor.execute {
             val launched = FreezeManager.launchApp(this, item.packageName)
             mainHandler.post {
+                if (!isUiAlive()) return@post
                 if (!launched) {
                     val msg = if (item.isSystem) "「${item.label}」无启动入口，可长按管理" else "无法启动「${item.label}」"
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -477,11 +507,12 @@ class MainActivity : Activity() {
             Toast.makeText(this, "当前视图应用均已冻结", Toast.LENGTH_SHORT).show()
             return
         }
+        val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val count = FreezeManager.freezePackages(this, targets)
             val reloaded = FreezeManager.loadManagedEntries(this)
             mainHandler.post {
-                if (isFinishing) return@post
+                if (!isUiAlive() || gen != refreshGen.get()) return@post
                 allEntries = reloaded
                 updateHeaderAndList()
                 Toast.makeText(this, if (count > 0) "已冻结 $count 个应用" else "操作未生效", Toast.LENGTH_SHORT).show()
@@ -501,10 +532,177 @@ class MainActivity : Activity() {
                 FreezeManager.freeze(this, entry.packageName)
             }
             mainHandler.post {
+                if (!isUiAlive()) return@post
                 if (!ok) {
                     Toast.makeText(this, "操作失败：${entry.label}", Toast.LENGTH_SHORT).show()
                 }
                 refreshSinglePackage(entry.packageName)
+            }
+        }
+    }
+
+    // ---------------- JSON 导入 / 导出流程 ----------------
+
+    private fun showConfigBackupDialog() {
+        val options = arrayOf(
+            "导出配置到 JSON 文件",
+            "从 JSON 文件导入配置",
+            "复制配置 JSON 到剪贴板",
+            "从剪贴板导入配置 JSON"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("导入 / 导出配置")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> launchExportFilePicker()
+                    1 -> launchImportFilePicker()
+                    2 -> exportConfigToClipboard()
+                    3 -> importConfigFromClipboard()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun launchExportFilePicker() {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, "litefreeze-$stamp.json")
+        }
+        runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_EXPORT_JSON)
+        }.onFailure {
+            Toast.makeText(this, "无法打开文件保存器，可改用剪贴板导出", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun launchImportFilePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // 使用 */* 搭配 EXTRA_MIME_TYPES，避免部分文件管理器无法选中 .json 文件
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+        }
+        runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_IMPORT_JSON)
+        }.onFailure {
+            Toast.makeText(this, "无法打开文件选择器，可改用剪贴板导入", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun exportConfigToUri(uri: Uri) {
+        FreezeManager.ioExecutor.execute {
+            val result = runCatching {
+                val json = FreezeManager.exportConfigJson(this)
+                val out = contentResolver.openOutputStream(uri, "wt")
+                    ?: contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("无法写入目标文件")
+                out.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                FreezeManager.getManagedPackages(this).size
+            }
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                result.onSuccess { count ->
+                    Toast.makeText(this, "导出成功（$count 个应用）", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun importConfigFromUri(uri: Uri) {
+        FreezeManager.ioExecutor.execute {
+            val parsed = runCatching {
+                val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                    val data = stream.readBytes()
+                    if (data.size > MAX_CONFIG_BYTES) {
+                        throw IllegalArgumentException("文件超过 2 MB，非有效配置文件")
+                    }
+                    data
+                } ?: throw IllegalStateException("无法读取所选文件")
+                FreezeManager.parseConfigJson(String(bytes, Charsets.UTF_8)).getOrThrow()
+            }
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                parsed.onSuccess { showImportConfirmDialog(it) }
+                    .onFailure { e -> Toast.makeText(this, "解析失败：${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun exportConfigToClipboard() {
+        FreezeManager.ioExecutor.execute {
+            val json = FreezeManager.exportConfigJson(this)
+            val count = FreezeManager.getManagedPackages(this).size
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                copyToClipboard("litefreeze-config", json)
+                Toast.makeText(this, "已复制配置 JSON（$count 个应用）", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun importConfigFromClipboard() {
+        val clip = getSystemService(ClipboardManager::class.java)?.primaryClip
+        val raw = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        } else {
+            ""
+        }
+        if (raw.isBlank()) {
+            Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
+            return
+        }
+        FreezeManager.ioExecutor.execute {
+            val parsed = FreezeManager.parseConfigJson(raw)
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                parsed.onSuccess { showImportConfirmDialog(it) }
+                    .onFailure { e -> Toast.makeText(this, "剪贴板 JSON 无效：${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun showImportConfirmDialog(config: ParsedConfig) {
+        val modeInfo = config.globalMode?.shortName ?: "保持现状"
+        val summary = buildString {
+            append("识别到 ${config.apps.size} 个应用、${config.tags.size} 个标签")
+            append("\n默认冻结模式：$modeInfo")
+            append("\n\n• 合并导入：保留现有列表，追加或更新导入项")
+            append("\n• 覆盖导入：以配置为准，移出项自动安全解冻")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("确认导入配置")
+            .setMessage(summary)
+            .setPositiveButton("合并导入") { _, _ -> executeConfigImport(config, replaceAll = false) }
+            .setNeutralButton("覆盖导入") { _, _ -> executeConfigImport(config, replaceAll = true) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun executeConfigImport(config: ParsedConfig, replaceAll: Boolean) {
+        FreezeManager.ioExecutor.execute {
+            val res = FreezeManager.importConfig(this, config, replaceAll)
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                if (replaceAll) {
+                    useGridView = FreezeManager.isGridView(this)
+                    viewToggleMenuItem?.title = if (useGridView) "列表" else "网格"
+                }
+                val parts = ArrayList<String>()
+                if (res.added > 0) parts.add("新增 ${res.added}")
+                if (res.updated > 0) parts.add("更新 ${res.updated}")
+                if (res.removed > 0) parts.add("移出 ${res.removed}")
+                if (res.skippedMissing > 0) parts.add("未安装跳过 ${res.skippedMissing}")
+                if (res.skippedProtected > 0) parts.add("受保护跳过 ${res.skippedProtected}")
+                val msg = if (parts.isEmpty()) "导入完成，无变更" else "导入完成：${parts.joinToString("，")}"
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                refreshAllData()
             }
         }
     }
@@ -534,8 +732,7 @@ class MainActivity : Activity() {
                 }
             }
             .setNeutralButton("复制包名") { _, _ ->
-                getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("pkg", entry.packageName))
+                copyToClipboard("pkg", entry.packageName)
                 Toast.makeText(this, entry.packageName, Toast.LENGTH_SHORT).show()
             }
             .show()
@@ -565,6 +762,7 @@ class MainActivity : Activity() {
                 FreezeManager.ioExecutor.execute {
                     val ok = FreezeManager.setAppModeOverride(this, entry.packageName, target)
                     mainHandler.post {
+                        if (!isUiAlive()) return@post
                         if (!ok) Toast.makeText(this, "模式切换失败", Toast.LENGTH_SHORT).show()
                         refreshSinglePackage(entry.packageName)
                     }
@@ -616,6 +814,7 @@ class MainActivity : Activity() {
                 FreezeManager.ioExecutor.execute {
                     FreezeManager.removeManagedPackage(this, entry.packageName)
                     mainHandler.post {
+                        if (!isUiAlive()) return@post
                         allEntries = allEntries.filterNot { it.packageName == entry.packageName }
                         FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                         updateHeaderAndList()
@@ -626,44 +825,48 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 添加应用弹窗（第三方 / 系统 分离） ----------------
+    // ---------------- 添加应用弹窗（图标 + 已选置顶 + 系统过滤 + 草稿提交） ----------------
 
     private fun showAddAppsDialog() {
-        Toast.makeText(this, "正在加载应用…", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在扫描应用…", Toast.LENGTH_SHORT).show()
         FreezeManager.ioExecutor.execute {
-            val allApps = FreezeManager.loadAllInstallableApps(this)
-            val userApps = allApps.filter { !it.isSystem }
-            val systemApps = allApps.filter { it.isSystem }
-            val managed = FreezeManager.getManagedPackages(this).toMutableSet()
+            val initialManaged = FreezeManager.getManagedPackages(this)
+            val allApps = FreezeManager.loadPickerApps(this)
+            val comparator = compareByDescending<PickerApp> { it.packageName in initialManaged }
+                .thenBy { it.label.lowercase() }
+            val userApps = allApps.filter { !it.isSystem }.sortedWith(comparator)
+            val systemApps = allApps.filter { it.isSystem }.sortedWith(comparator)
+            val appByPkg = allApps.associateBy { it.packageName }
 
             mainHandler.post {
-                if (isFinishing) return@post
+                if (!isUiAlive()) return@post
 
+                val draftSelected = initialManaged.toMutableSet()
                 var showingSystem = false
+                var onlyLaunchableSystem = true
+                var onlySelected = false
                 var query = ""
-                var filtered: List<AppEntry> = userApps
-                var changed = false
+                var filtered: List<PickerApp> = userApps
 
                 val container = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), dp(8), dp(12), dp(4))
+                    setPadding(dp(12), dp(8), dp(12), dp(2))
                 }
 
+                // 顶部：第三方 / 系统 切换
                 val tabRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, 0, 0, dp(6))
                 }
                 val userTabBtn = TextView(this).apply {
-                    text = "第三方 (${userApps.size})"
                     gravity = Gravity.CENTER
                     setPadding(dp(8), dp(7), dp(8), dp(7))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 }
                 val sysTabBtn = TextView(this).apply {
-                    text = "系统 (${systemApps.size})"
                     gravity = Gravity.CENTER
                     setPadding(dp(8), dp(7), dp(8), dp(7))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 }
                 tabRow.addView(
                     userTabBtn,
@@ -671,16 +874,41 @@ class MainActivity : Activity() {
                 )
                 tabRow.addView(sysTabBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
+                // 搜索框 + 快捷过滤胶囊
+                val filterRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 0, 0, dp(4))
+                }
                 val searchInput = EditText(this).apply {
                     hint = "搜索应用名或包名"
                     isSingleLine = true
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 }
-                val appListView = ListView(this)
+                val filterChip = TextView(this).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setPadding(dp(9), dp(5), dp(9), dp(5))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = dp(6) }
+                }
+                filterRow.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                filterRow.addView(filterChip)
 
-                val pickerAdapter = object : BaseAdapter() {
+                val appListView = ListView(this).apply { dividerHeight = 1 }
+                lateinit var pickerAdapter: BaseAdapter
+                var dialogRef: AlertDialog? = null
+
+                val pickerIconRefresh = Runnable {
+                    if (isUiAlive() && dialogRef?.isShowing == true) {
+                        pickerAdapter.notifyDataSetChanged()
+                    }
+                }
+
+                pickerAdapter = object : BaseAdapter() {
                     override fun getCount(): Int = filtered.size
-                    override fun getItem(position: Int): AppEntry = filtered[position]
+                    override fun getItem(position: Int): PickerApp = filtered[position]
                     override fun getItemId(position: Int): Long = position.toLong()
 
                     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
@@ -692,30 +920,34 @@ class MainActivity : Activity() {
                                 gravity = Gravity.CENTER_VERTICAL
                                 setPadding(dp(2), dp(6), dp(2), dp(6))
                             }
-                            val cb = CheckBox(this@MainActivity).apply {
-                                isFocusable = false
-                                isClickable = false
+                            val icon = ImageView(this@MainActivity).apply {
+                                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
                             }
                             val textCol = LinearLayout(this@MainActivity).apply {
                                 orientation = LinearLayout.VERTICAL
-                                setPadding(dp(6), 0, 0, 0)
+                                setPadding(dp(8), 0, dp(6), 0)
                             }
                             val nameTv = TextView(this@MainActivity).apply {
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                                 maxLines = 1
                                 ellipsize = TextUtils.TruncateAt.END
                             }
                             val pkgTv = TextView(this@MainActivity).apply {
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                                 alpha = 0.6f
                                 maxLines = 1
                                 ellipsize = TextUtils.TruncateAt.END
                             }
                             textCol.addView(nameTv)
                             textCol.addView(pkgTv)
-                            row.addView(cb)
+                            val cb = CheckBox(this@MainActivity).apply {
+                                isFocusable = false
+                                isClickable = false
+                            }
+                            row.addView(icon)
                             row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                            holder = PickerHolder(cb, nameTv, pkgTv)
+                            row.addView(cb)
+                            holder = PickerHolder(icon, nameTv, pkgTv, cb)
                             row.tag = holder
                         } else {
                             row = convertView as LinearLayout
@@ -723,24 +955,51 @@ class MainActivity : Activity() {
                         }
 
                         val item = getItem(position)
-                        holder.cb.isChecked = managed.contains(item.packageName)
+                        bindIcon(holder.icon, item.packageName, frozen = false, refreshRunnable = pickerIconRefresh)
                         holder.nameTv.text = item.label
                         holder.pkgTv.text = item.packageName
+                        holder.cb.isChecked = item.packageName in draftSelected
                         return row
                     }
                 }
 
+                // 底部选项：新增应用保存后立即冻结
+                val freezeNowCheck = CheckBox(this).apply {
+                    text = "新增应用保存后立即冻结"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    isChecked = isDeviceOwnerActive
+                    visibility = if (isDeviceOwnerActive) View.VISIBLE else View.GONE
+                }
+
                 fun updatePickerState() {
+                    val userSelectedCount = userApps.count { it.packageName in draftSelected }
+                    val sysSelectedCount = systemApps.count { it.packageName in draftSelected }
+                    userTabBtn.text = "第三方 $userSelectedCount/${userApps.size}"
+                    sysTabBtn.text = "系统 $sysSelectedCount/${systemApps.size}"
                     stylePickerTab(userTabBtn, !showingSystem)
                     stylePickerTab(sysTabBtn, showingSystem)
-                    val source = if (showingSystem) systemApps else userApps
-                    filtered = if (query.isEmpty()) {
-                        source
+
+                    if (showingSystem) {
+                        filterChip.text = if (onlyLaunchableSystem) "仅带图标" else "全部系统"
+                        styleToggleChip(filterChip, onlyLaunchableSystem)
                     } else {
-                        source.filter {
-                            it.label.lowercase().contains(query) || it.packageName.lowercase().contains(query)
-                        }
+                        filterChip.text = "仅看已选"
+                        styleToggleChip(filterChip, onlySelected)
                     }
+
+                    val source = if (showingSystem) systemApps else userApps
+                    filtered = source.filter { app ->
+                        val passMode = if (showingSystem) {
+                            !onlyLaunchableSystem || app.isLaunchable || app.packageName in draftSelected
+                        } else {
+                            !onlySelected || app.packageName in draftSelected
+                        }
+                        if (!passMode) return@filter false
+                        if (query.isEmpty()) true
+                        else app.label.lowercase().contains(query) || app.packageName.lowercase().contains(query)
+                    }
+
+                    dialogRef?.setTitle("添加应用（已选 ${draftSelected.size}）")
                     pickerAdapter.notifyDataSetChanged()
                 }
 
@@ -758,26 +1017,23 @@ class MainActivity : Activity() {
                         appListView.setSelection(0)
                     }
                 }
+                filterChip.setOnClickListener {
+                    if (showingSystem) {
+                        onlyLaunchableSystem = !onlyLaunchableSystem
+                    } else {
+                        onlySelected = !onlySelected
+                    }
+                    updatePickerState()
+                    appListView.setSelection(0)
+                }
 
                 appListView.adapter = pickerAdapter
                 appListView.setOnItemClickListener { _, _, position, _ ->
                     val item = filtered.getOrNull(position) ?: return@setOnItemClickListener
-                    changed = true
-                    if (managed.contains(item.packageName)) {
-                        managed.remove(item.packageName)
-                        FreezeManager.ioExecutor.execute {
-                            FreezeManager.removeManagedPackage(this, item.packageName)
-                        }
-                    } else {
-                        managed.add(item.packageName)
-                        val defaultTag = when {
-                            item.isSystem -> "系统"
-                            selectedTag != TAG_ALL && selectedTag != TAG_UNTAGGED -> selectedTag
-                            else -> null
-                        }
-                        FreezeManager.addManagedPackage(this, item.packageName, defaultTag)
+                    if (!draftSelected.remove(item.packageName)) {
+                        draftSelected.add(item.packageName)
                     }
-                    pickerAdapter.notifyDataSetChanged()
+                    updatePickerState()
                 }
 
                 searchInput.addTextChangedListener(object : TextWatcher {
@@ -789,17 +1045,52 @@ class MainActivity : Activity() {
                     }
                 })
 
-                updatePickerState()
                 container.addView(tabRow)
-                container.addView(searchInput)
-                container.addView(appListView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(400)))
+                container.addView(filterRow)
+                container.addView(appListView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(380)))
+                container.addView(freezeNowCheck)
 
-                AlertDialog.Builder(this)
-                    .setTitle("添加应用")
+                val dialog = AlertDialog.Builder(this)
+                    .setTitle("添加应用（已选 ${draftSelected.size}）")
                     .setView(container)
-                    .setPositiveButton("完成", null)
-                    .setOnDismissListener { if (changed) refreshAllData() }
-                    .show()
+                    .setPositiveButton("保存") { _, _ ->
+                        val toAdd = draftSelected
+                            .filterNot { it in initialManaged }
+                            .mapNotNull { appByPkg[it] }
+                        val toRemove = initialManaged.filterNot { it in draftSelected }
+                        if (toAdd.isEmpty() && toRemove.isEmpty()) return@setPositiveButton
+
+                        val autoTag = if (selectedTag != TAG_ALL && selectedTag != TAG_UNTAGGED) selectedTag else null
+                        val shouldFreeze = isDeviceOwnerActive && freezeNowCheck.isChecked
+
+                        FreezeManager.ioExecutor.execute {
+                            val res = FreezeManager.applyManagedEdits(
+                                context = this,
+                                toAdd = toAdd,
+                                toRemove = toRemove,
+                                defaultTagForUserApps = autoTag,
+                                freezeAdded = shouldFreeze
+                            )
+                            mainHandler.post {
+                                if (!isUiAlive()) return@post
+                                val msgParts = ArrayList<String>()
+                                if (res.added > 0) msgParts.add("新增 ${res.added}")
+                                if (res.frozen > 0) msgParts.add("已冻结 ${res.frozen}")
+                                if (res.removed > 0) msgParts.add("移出 ${res.removed}")
+                                if (msgParts.isNotEmpty()) {
+                                    Toast.makeText(this, msgParts.joinToString("，"), Toast.LENGTH_SHORT).show()
+                                }
+                                refreshAllData()
+                            }
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .setOnDismissListener { mainHandler.removeCallbacks(pickerIconRefresh) }
+                    .create()
+
+                dialogRef = dialog
+                updatePickerState()
+                dialog.show()
             }
         }
     }
@@ -814,10 +1105,15 @@ class MainActivity : Activity() {
         }
         tv.background = GradientDrawable().apply {
             cornerRadius = dp(8).toFloat()
-            setColor(
-                if (selected) Color.parseColor("#1565C0")
-                else Color.parseColor("#22888888")
-            )
+            setColor(if (selected) Color.parseColor("#1565C0") else Color.parseColor("#22888888"))
+        }
+    }
+
+    private fun styleToggleChip(tv: TextView, active: Boolean) {
+        tv.setTextColor(if (active) Color.WHITE else resolvePrimaryTextColor())
+        tv.background = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(if (active) Color.parseColor("#00796B") else Color.parseColor("#22888888"))
         }
     }
 
@@ -921,6 +1217,7 @@ class MainActivity : Activity() {
                 FreezeManager.ioExecutor.execute {
                     val ok = FreezeManager.clearDeviceOwnerSafely(this)
                     mainHandler.post {
+                        if (!isUiAlive()) return@post
                         Toast.makeText(this, if (ok) "已安全解除，所有应用已解冻" else "解除失败", Toast.LENGTH_LONG).show()
                         refreshAllData()
                     }
@@ -930,9 +1227,14 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 图标异步加载（有界缓存 + 去重） ----------------
+    // ---------------- 图标加载（有界缓存 + 去重 + 防抖合批刷新） ----------------
 
-    private fun bindIcon(iconView: ImageView, pkg: String, frozen: Boolean) {
+    private fun bindIcon(
+        iconView: ImageView,
+        pkg: String,
+        frozen: Boolean,
+        refreshRunnable: Runnable = mainIconRefreshRunnable
+    ) {
         iconView.colorFilter = if (frozen) frozenColorFilter else null
         iconView.alpha = if (frozen) 0.55f else 1.0f
         iconView.tag = pkg
@@ -946,18 +1248,21 @@ class MainActivity : Activity() {
         iconView.setImageResource(R.drawable.ic_launcher)
         if (loadingIcons.add(pkg)) {
             FreezeManager.ioExecutor.execute {
-                val drawable = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+                val drawable = try {
+                    runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+                } finally {
+                    loadingIcons.remove(pkg)
+                }
                 if (drawable != null) {
                     iconCache.put(pkg, drawable)
-                }
-                loadingIcons.remove(pkg)
-                if (drawable != null) {
                     mainHandler.post {
+                        if (!isUiAlive()) return@post
                         if (iconView.tag == pkg) {
                             iconView.setImageDrawable(drawable)
                         } else {
-                            // 视图复用期间已滚动，轻量刷新当前可见项
-                            if (useGridView) gridAdapter.notifyDataSetChanged() else listAdapter.notifyDataSetChanged()
+                            // 视图复用期间已滚动：合并 60ms 内的刷新，避免高频全表重绘
+                            mainHandler.removeCallbacks(refreshRunnable)
+                            mainHandler.postDelayed(refreshRunnable, 60L)
                         }
                     }
                 }
@@ -965,7 +1270,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------- 适配器 1：4 列高密度图标网格 ----------------
+    // ---------------- 适配器 1：5 列高密度图标网格 ----------------
 
     private inner class GridAppAdapter : BaseAdapter() {
         override fun getCount(): Int = displayedEntries.size
@@ -979,27 +1284,25 @@ class MainActivity : Activity() {
                 cell = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
-                    setPadding(dp(4), dp(7), dp(4), dp(7))
+                    setPadding(dp(2), dp(6), dp(2), dp(5))
                 }
 
                 val iconBox = FrameLayout(this@MainActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
                 }
                 val icon = ImageView(this@MainActivity).apply {
-                    layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
+                    layoutParams = FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER)
                 }
-                // 仅运行中显示右上角小绿点
                 val activeDot = View(this@MainActivity).apply {
-                    layoutParams = FrameLayout.LayoutParams(dp(9), dp(9), Gravity.TOP or Gravity.END)
+                    layoutParams = FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.END)
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(Color.parseColor("#2E7D32"))
                         setStroke(dp(1), Color.WHITE)
                     }
                 }
-                // 仅单独指定了冻结模式时显示右下角微标
                 val modeChip = TextView(this@MainActivity).apply {
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
                     setTextColor(Color.WHITE)
                     setPadding(dp(3), 0, dp(3), 0)
                     background = GradientDrawable().apply {
@@ -1017,20 +1320,17 @@ class MainActivity : Activity() {
                 iconBox.addView(modeChip)
 
                 val nameTv = TextView(this@MainActivity).apply {
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                     gravity = Gravity.CENTER
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    setPadding(dp(2), dp(3), dp(2), 0)
+                    setPadding(dp(1), dp(3), dp(1), 0)
                 }
 
                 cell.addView(iconBox)
                 cell.addView(
                     nameTv,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                 )
 
                 holder = GridHolder(icon, activeDot, modeChip, nameTv)
@@ -1096,9 +1396,7 @@ class MainActivity : Activity() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setTextColor(Color.WHITE)
                     setPadding(dp(10), dp(4), dp(10), dp(4))
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(12).toFloat()
-                    }
+                    background = GradientDrawable().apply { cornerRadius = dp(12).toFloat() }
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1143,10 +1441,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun copyToClipboard(label: String, text: String) {
+        getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    private fun resolvePrimaryTextColor(): Int {
+        val typed = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.textColorPrimary, typed, true)) {
+            if (typed.resourceId != 0) getColor(typed.resourceId) else typed.data
+        } else {
+            Color.GRAY
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
     private class PickerHolder(
-        val cb: CheckBox,
+        val icon: ImageView,
         val nameTv: TextView,
-        val pkgTv: TextView
+        val pkgTv: TextView,
+        val cb: CheckBox
     )
 
     private class GridHolder(
@@ -1163,25 +1479,20 @@ class MainActivity : Activity() {
         val actionPill: TextView
     )
 
-    private fun resolvePrimaryTextColor(): Int {
-        val typed = TypedValue()
-        return if (theme.resolveAttribute(android.R.attr.textColorPrimary, typed, true)) {
-            if (typed.resourceId != 0) getColor(typed.resourceId) else typed.data
-        } else {
-            Color.GRAY
-        }
-    }
-
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
-
     companion object {
+        private const val GRID_COLUMNS = 5
+        private const val MAX_CONFIG_BYTES = 2 * 1024 * 1024
+
         private const val MENU_TOGGLE_VIEW = 1
         private const val MENU_ADD = 2
-        private const val MENU_GLOBAL_MODE = 3
-        private const val MENU_MANAGE_TAGS = 4
-        private const val MENU_REFRESH = 5
-        private const val MENU_CLEAR_DO = 6
+        private const val MENU_BACKUP = 3
+        private const val MENU_GLOBAL_MODE = 4
+        private const val MENU_MANAGE_TAGS = 5
+        private const val MENU_REFRESH = 6
+        private const val MENU_CLEAR_DO = 7
+
+        private const val REQ_EXPORT_JSON = 1001
+        private const val REQ_IMPORT_JSON = 1002
 
         private const val TAG_ALL = "__ALL__"
         private const val TAG_UNTAGGED = "__UNTAGGED__"
