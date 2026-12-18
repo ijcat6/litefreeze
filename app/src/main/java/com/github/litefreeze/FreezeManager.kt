@@ -1193,10 +1193,17 @@ object FreezeManager {
         val info = runCatching {
             pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
         }.getOrNull()
+        if (info == null) {
+            if (isDo) pruneDeadPackages(context, listOf(pkg))
+            return null
+        }
 
         val hidden = if (isDo) isHiddenSafe(mgr, comp, pkg) else false
         val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
-
+        if (!installed && !hidden) {
+            if (isDo) pruneDeadPackages(context, listOf(pkg))
+            return null
+        }
         val suspended = if (isDo && !hidden) isSuspendedSafe(mgr, comp, pkg) else false
 
         val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
@@ -1257,7 +1264,7 @@ object FreezeManager {
         if (deadPkgs.isNotEmpty()) {
             pruneDeadPackages(context, deadPkgs)
         }
-
+        
     }
 
     @Suppress("DEPRECATION")
