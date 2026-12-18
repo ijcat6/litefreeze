@@ -1181,7 +1181,7 @@ object FreezeManager {
         }.getOrDefault(false)
     }
 
-    // ---------------- 应用扫描 ----------------
+    // ---------------- 应用扫描（读列表不做自动删包，防止系统过渡态误清） ----------------
 
     @Suppress("DEPRECATION")
     fun loadSingleEntry(context: Context, pkg: String): AppEntry? {
@@ -1192,18 +1192,11 @@ object FreezeManager {
 
         val info = runCatching {
             pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
-        }.getOrNull()
-        if (info == null) {
-            if (isDo) pruneDeadPackages(context, listOf(pkg))
-            return null
-        }
+        }.getOrNull() ?: return null
 
         val hidden = if (isDo) isHiddenSafe(mgr, comp, pkg) else false
         val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
-        if (!installed && !hidden) {
-            if (isDo) pruneDeadPackages(context, listOf(pkg))
-            return null
-        }
+        if (!installed && !hidden) return null
         val suspended = if (isDo && !hidden) isSuspendedSafe(mgr, comp, pkg) else false
 
         val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
@@ -1232,24 +1225,17 @@ object FreezeManager {
         val allTags = tagPrefs(context).all
 
         val result = ArrayList<AppEntry>(managed.size)
-        val deadPkgs = ArrayList<String>()
         var unfrozenCount = 0
 
         for (pkg in managed) {
             val info = runCatching {
                 pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
-            }.getOrNull()
-            if (info == null) {
-                if (isDo) deadPkgs.add(pkg)
-                continue
-            }
+            }.getOrNull() ?: continue
 
             val hidden = if (isDo) isHiddenSafe(mgr, comp, pkg) else false
             val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
-            if (!installed && !hidden) {
-                if (isDo) deadPkgs.add(pkg)
-                continue
-            }
+            if (!installed && !hidden) continue
+
             val suspended = if (isDo && !hidden) isSuspendedSafe(mgr, comp, pkg) else false
             if (!hidden && !suspended) unfrozenCount++
 
@@ -1261,10 +1247,9 @@ object FreezeManager {
             result.add(AppEntry(pkg, label, isSystem, hidden, suspended, tag, modeOverride))
         }
 
-        if (deadPkgs.isNotEmpty()) {
-            pruneDeadPackages(context, deadPkgs)
-        }
-        
+        pruneOrphanDiskIconsOnce(context, managed)
+        updateCachedUnfrozenCount(context, unfrozenCount)
+        return result.sortedWith(ENTRY_COMPARATOR)
     }
 
     @Suppress("DEPRECATION")
