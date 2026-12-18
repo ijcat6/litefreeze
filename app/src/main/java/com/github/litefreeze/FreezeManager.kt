@@ -14,6 +14,7 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -26,6 +27,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class FreezeMode(val title: String, val shortName: String) {
@@ -115,9 +117,11 @@ object FreezeManager {
 
     private const val CONFIG_VERSION = 2
     private const val DEFAULT_ICON_PX = 112
+    private const val ICON_EXT = ".webp"
     private val DEFAULT_TAGS = listOf("低频", "购物", "社交", "系统")
 
     private val GRAY_FILTER = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+    private val UNSAFE_FILENAME_REGEX = Regex("[^a-zA-Z0-9._-]")
 
     // 硬保护列表：禁止冻结极易导致非 Root 设备失控的核心组件
     private val CORE_PROTECTED_PACKAGES = setOf(
@@ -134,7 +138,7 @@ object FreezeManager {
     val ENTRY_COMPARATOR: Comparator<AppEntry> =
         compareBy<AppEntry> { it.isFrozen }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.label }
 
-    // 共享单线程执行器：空闲 10 秒自动回收核心线程，后台零线程常驻
+    // 共享单线程执行器：空闲 10 秒自动回收核心线程，确保后台零常驻线程
     val ioExecutor: ExecutorService = ThreadPoolExecutor(
         1, 1, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
     ).apply {
@@ -143,6 +147,7 @@ object FreezeManager {
 
     private val stateLock = Any()
     private val externalChangeVersion = AtomicLong(0L)
+    private val iconsPrunedThisProcess = AtomicBoolean(false)
     private var managedCache: Set<String>? = null
 
     fun getExternalChangeVersion(): Long = externalChangeVersion.get()
@@ -205,6 +210,13 @@ object FreezeManager {
         }
     }
 
+    private fun invalidateCachedUnfrozenCount(context: Context) {
+        val prefs = mainPrefs(context)
+        if (prefs.getInt(KEY_CACHED_UNFROZEN, -1) != -1) {
+            prefs.edit().putInt(KEY_CACHED_UNFROZEN, -1).apply()
+        }
+    }
+
     fun isGridView(context: Context): Boolean =
         mainPrefs(context).getBoolean(KEY_GRID_VIEW, true)
 
@@ -212,17 +224,41 @@ object FreezeManager {
         mainPrefs(context).edit().putBoolean(KEY_GRID_VIEW, grid).apply()
     }
 
-    // ---------------- 图标双位图生成 + 磁盘缓存 ----------------
+    // ---------------- 图标双位图 + 仅受管 WebP 磁盘缓存 ----------------
 
-    private fun iconCacheFile(context: Context, pkg: String): File {
-        val safe = pkg.replace('/', '_').replace('\\', '_').replace("..", "_")
-        return File(File(context.applicationContext.cacheDir, "icons"), "$safe.png")
-    }
+    private fun iconCacheDir(context: Context): File =
+        File(context.applicationContext.cacheDir, "icons")
+
+    private fun iconFileName(pkg: String): String =
+        "${pkg.replace(UNSAFE_FILENAME_REGEX, "_")}$ICON_EXT"
+
+    private fun iconCacheFile(context: Context, pkg: String): File =
+        File(iconCacheDir(context), iconFileName(pkg))
 
     private fun deleteIconCacheFile(context: Context, pkg: String) {
         runCatching {
             val file = iconCacheFile(context, pkg)
             if (file.exists()) file.delete()
+        }
+    }
+
+    private fun clearAllDiskIcons(context: Context) {
+        runCatching {
+            iconCacheDir(context).listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    private fun pruneOrphanDiskIconsOnce(context: Context, managed: Set<String>) {
+        if (!iconsPrunedThisProcess.compareAndSet(false, true)) return
+        runCatching {
+            val dir = iconCacheDir(context)
+            val files = dir.listFiles() ?: return
+            val validNames = managed.mapTo(HashSet(managed.size)) { iconFileName(it) }
+            for (f in files) {
+                if (f.name !in validNames) {
+                    f.delete()
+                }
+            }
         }
     }
 
@@ -239,8 +275,14 @@ object FreezeManager {
         runCatching {
             file.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val tmp = File(file.parentFile, "${file.name}.tmp")
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION")
+                Bitmap.CompressFormat.WEBP
+            }
             FileOutputStream(tmp).use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                bmp.compress(format, 85, out)
             }
             if (!tmp.renameTo(file)) {
                 tmp.delete()
@@ -280,14 +322,18 @@ object FreezeManager {
 
     /**
      * 加载不可变彩色 + 灰度双位图：
-     * - 隐藏态优先读取本地磁盘缓存，规避系统屏蔽隐藏包资源
-     * - 正常态按 APK 修改时间自动刷新磁盘缓存
-     * - 灰度图直接固化 RGB 像素，彻底避免 AdaptiveIconDrawable/ColorFilter 失效
+     * - persistToDisk=true 仅用于受管应用及隐藏前落盘，避免弹窗浏览污染存储空间
+     * - 隐藏态优先命中本地 WebP 缓存，正常态随 APK 更新自动刷新
      */
     @Suppress("DEPRECATION")
-    fun loadAppIconBitmaps(context: Context, pkg: String, sizePx: Int = DEFAULT_ICON_PX): IconBitmaps? {
+    fun loadAppIconBitmaps(
+        context: Context,
+        pkg: String,
+        sizePx: Int = DEFAULT_ICON_PX,
+        persistToDisk: Boolean = true
+    ): IconBitmaps? {
         val safeSize = sizePx.coerceIn(72, 144)
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
         val cacheFile = iconCacheFile(context, pkg)
 
         val info = runCatching {
@@ -344,7 +390,7 @@ object FreezeManager {
         }
 
         val colorBmp = runCatching { drawableToBitmap(loaded, safeSize) }.getOrNull() ?: return null
-        if (!isFallbackRobot) {
+        if (persistToDisk && !isFallbackRobot) {
             saveIconToDisk(cacheFile, colorBmp)
         }
         return IconBitmaps(colorBmp, toGrayscale(colorBmp))
@@ -352,7 +398,7 @@ object FreezeManager {
 
     private fun ensureIconCachedBeforeHide(context: Context, pkg: String) {
         if (!iconCacheFile(context, pkg).exists()) {
-            loadAppIconBitmaps(context, pkg, DEFAULT_ICON_PX)
+            loadAppIconBitmaps(context, pkg, DEFAULT_ICON_PX, persistToDisk = true)
         }
     }
 
@@ -403,7 +449,7 @@ object FreezeManager {
         return FreezeMode.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
     }
 
-    // ---------------- 有序标签管理（支持手动排序） ----------------
+    // ---------------- 有序标签管理 ----------------
 
     private fun loadTagOrderLocked(context: Context): MutableList<String> {
         val prefs = mainPrefs(context)
@@ -472,9 +518,7 @@ object FreezeManager {
             val trimmed = t.trim()
             if (trimmed.isNotEmpty() && trimmed in currentSet) next.add(trimmed)
         }
-        for (t in current) {
-            next.add(t)
-        }
+        current.forEach { next.add(it) }
         val finalOrder = next.toList()
         val editor = mainPrefs(context).edit()
         saveTagOrderLocked(editor, finalOrder)
@@ -507,7 +551,6 @@ object FreezeManager {
             if (existingNewIdx >= 0) {
                 if (oldIdx >= 0) tags.removeAt(oldIdx)
             } else if (oldIdx >= 0) {
-                // 原地替换，保持原有手动顺序
                 tags[oldIdx] = newTag
             } else {
                 tags.add(newTag)
@@ -563,7 +606,7 @@ object FreezeManager {
         }
     }
 
-    // ---------------- 受管列表管理（隔离快照引用） ----------------
+    // ---------------- 受管列表管理 ----------------
 
     fun getManagedPackages(context: Context): Set<String> = synchronized(stateLock) {
         getManagedPackagesLocked(context)
@@ -693,10 +736,13 @@ object FreezeManager {
         } else {
             0
         }
+        if (addedPkgs.isNotEmpty() || removedCount > 0) {
+            invalidateCachedUnfrozenCount(context)
+        }
         return BatchEditResult(addedPkgs.size, removedCount, frozenCount)
     }
 
-    // ---------------- JSON 配置导出 / 导入（纯 v2 分组格式，保留手动标签顺序） ----------------
+    // ---------------- JSON 配置导出 / 导入（纯 v2 分组格式，保留标签顺序） ----------------
 
     private data class ExportSnapshot(
         val globalMode: FreezeMode,
@@ -808,7 +854,6 @@ object FreezeManager {
         val tags = LinkedHashSet<String>()
         val dedup = LinkedHashMap<String, ConfigAppItem>()
 
-        // 保留 JSON 文件中的 groups 键顺序作为手动标签顺序
         val groupsObj = root.getJSONObject("groups")
         val groupKeys = groupsObj.keys()
         while (groupKeys.hasNext()) {
@@ -845,7 +890,7 @@ object FreezeManager {
 
     @Suppress("DEPRECATION")
     fun importConfig(context: Context, config: ParsedConfig, replaceAll: Boolean): ImportResult {
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
         val mgr = dpm(context)
         val isDo = mgr.isDeviceOwnerApp(context.packageName)
         val comp = admin(context)
@@ -923,6 +968,9 @@ object FreezeManager {
             tagEditor.apply()
             modeEditor.apply()
         }
+
+        iconsPrunedThisProcess.set(false)
+        invalidateCachedUnfrozenCount(context)
 
         return ImportResult(
             added = added,
@@ -1042,7 +1090,7 @@ object FreezeManager {
             return FreezeBatchResult(emptyMap(), emptySet(), 0)
         }
 
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
         val comp = admin(context)
         val globalMode = getFreezeMode(context)
         val overrides = modePrefs(context).all
@@ -1102,20 +1150,21 @@ object FreezeManager {
     }
 
     fun launchApp(context: Context, pkg: String): Boolean {
-        val mgr = dpm(context)
+        val appCtx = context.applicationContext
+        val mgr = dpm(appCtx)
         var wasHidden = false
-        if (mgr.isDeviceOwnerApp(context.packageName)) {
-            val comp = admin(context)
+        if (mgr.isDeviceOwnerApp(appCtx.packageName)) {
+            val comp = admin(appCtx)
             wasHidden = isHiddenSafe(mgr, comp, pkg)
             val wasSuspended = if (wasHidden) false else isSuspendedSafe(mgr, comp, pkg)
             if (wasHidden || wasSuspended) {
                 unfreezeKnown(mgr, comp, pkg, isHidden = wasHidden, isSuspended = wasSuspended)
-                val cached = getCachedUnfrozenCount(context)
-                if (cached >= 0) updateCachedUnfrozenCount(context, cached + 1)
+                val cached = getCachedUnfrozenCount(appCtx)
+                if (cached >= 0) updateCachedUnfrozenCount(appCtx, cached + 1)
             }
         }
 
-        val pm = context.packageManager
+        val pm = appCtx.packageManager
         var intent = pm.getLaunchIntentForPackage(pkg)
         if (intent == null && wasHidden) {
             repeat(3) {
@@ -1127,7 +1176,7 @@ object FreezeManager {
         val launchIntent = intent ?: return false
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
-            context.startActivity(launchIntent)
+            appCtx.startActivity(launchIntent)
             true
         }.getOrDefault(false)
     }
@@ -1136,7 +1185,7 @@ object FreezeManager {
 
     @Suppress("DEPRECATION")
     fun loadSingleEntry(context: Context, pkg: String): AppEntry? {
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
         val mgr = dpm(context)
         val isDo = mgr.isDeviceOwnerApp(context.packageName)
         val comp = admin(context)
@@ -1172,7 +1221,7 @@ object FreezeManager {
 
     @Suppress("DEPRECATION")
     fun loadManagedEntries(context: Context): List<AppEntry> {
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
         val mgr = dpm(context)
         val isDo = mgr.isDeviceOwnerApp(context.packageName)
         updateCachedIsDo(context, isDo)
@@ -1215,13 +1264,14 @@ object FreezeManager {
         if (deadPkgs.isNotEmpty()) {
             pruneDeadPackages(context, deadPkgs)
         }
+        pruneOrphanDiskIconsOnce(context, getManagedPackages(context))
         updateCachedUnfrozenCount(context, unfrozenCount)
         return result.sortedWith(ENTRY_COMPARATOR)
     }
 
     @Suppress("DEPRECATION")
     fun loadPickerApps(context: Context): List<PickerApp> {
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val launchablePkgs = runCatching {
             pm.queryIntentActivities(
@@ -1265,7 +1315,7 @@ object FreezeManager {
         val mgr = dpm(context)
         if (!mgr.isDeviceOwnerApp(context.packageName)) return true
         val comp = admin(context)
-        val pm = context.packageManager
+        val pm = context.applicationContext.packageManager
 
         val allPkgs = LinkedHashSet<String>()
         allPkgs.addAll(getManagedPackages(context))
@@ -1281,6 +1331,7 @@ object FreezeManager {
         }.getOrDefault(false)
 
         if (cleared) {
+            clearAllDiskIcons(context)
             mainPrefs(context).edit()
                 .putBoolean(KEY_CACHED_IS_DO, false)
                 .putInt(KEY_CACHED_UNFROZEN, 0)

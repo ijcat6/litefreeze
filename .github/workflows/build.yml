@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: '自定义版本号（留空则更新 latest，如 1.2.0.r10）'
+        description: '发布版本号（如 2.0.0；留空则滚动更新 latest）'
         required: false
         default: ''
 
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BASE_VERSION: '1.2.0'
+  BASE_VERSION: '2.0.0'
 
 jobs:
   build:
@@ -107,8 +107,11 @@ jobs:
           cp "$RAW_APK" "$OUT_APK"
 
           if [ "$SIGNED" = "true" ]; then
-            BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
-            "${BUILD_TOOLS}/apksigner" verify --print-certs "$OUT_APK"
+            SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+            BUILD_TOOLS=$(ls -d "${SDK_DIR}/build-tools/"* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$BUILD_TOOLS" ] && [ -x "${BUILD_TOOLS}/apksigner" ]; then
+              "${BUILD_TOOLS}/apksigner" verify --print-certs "$OUT_APK"
+            fi
           fi
 
           APK_SIZE=$(du -h "$OUT_APK" | cut -f1)

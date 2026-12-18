@@ -85,7 +85,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        useGridView = FreezeManager.isGridView(this)
+        useGridView = FreezeManager.isGridView(applicationContext)
         selectedTag = savedInstanceState?.getString(STATE_SELECTED_TAG) ?: TAG_ALL
         iconSizePx = dp(42).coerceIn(72, 128)
         title = "LiteFreeze"
@@ -112,7 +112,7 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             visibility = View.GONE
             setOnClickListener {
-                copyToClipboard("dpm", FreezeManager.activateCommand(this@MainActivity))
+                copyToClipboard("dpm", FreezeManager.activateCommand(applicationContext))
                 Toast.makeText(this@MainActivity, "已复制激活命令", Toast.LENGTH_SHORT).show()
             }
         }
@@ -285,7 +285,7 @@ class MainActivity : Activity() {
         return when (item.itemId) {
             MENU_TOGGLE_VIEW -> {
                 useGridView = !useGridView
-                FreezeManager.setGridView(this, useGridView)
+                FreezeManager.setGridView(applicationContext, useGridView)
                 viewToggleMenuItem?.title = if (useGridView) "列表" else "网格"
                 applyViewVisibility()
                 true
@@ -336,11 +336,12 @@ class MainActivity : Activity() {
 
     private fun refreshAllData() {
         failedIcons.clear()
+        val appCtx = applicationContext
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
-            val isDo = FreezeManager.isDeviceOwner(this)
-            val loaded = FreezeManager.loadManagedEntries(this)
-            val tags = FreezeManager.getAllTags(this)
+            val isDo = FreezeManager.isDeviceOwner(appCtx)
+            val loaded = FreezeManager.loadManagedEntries(appCtx)
+            val tags = FreezeManager.getAllTags(appCtx)
             val extVer = FreezeManager.getExternalChangeVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
@@ -355,10 +356,11 @@ class MainActivity : Activity() {
 
     private fun refreshSinglePackage(pkg: String) {
         failedIcons.remove(pkg)
+        val appCtx = applicationContext
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
-            val updated = FreezeManager.loadSingleEntry(this, pkg)
-            val tags = FreezeManager.getAllTags(this)
+            val updated = FreezeManager.loadSingleEntry(appCtx, pkg)
+            val tags = FreezeManager.getAllTags(appCtx)
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 val next = allEntries.toMutableList()
@@ -372,7 +374,7 @@ class MainActivity : Activity() {
                 }
                 allEntries = next.sortedWith(FreezeManager.ENTRY_COMPARATOR)
                 orderedTags = tags
-                FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
+                FreezeManager.updateCachedUnfrozenCount(appCtx, allEntries.count { !it.isFrozen })
                 updateHeaderAndList()
             }
         }
@@ -390,7 +392,7 @@ class MainActivity : Activity() {
             inactiveBanner.visibility = View.GONE
         } else {
             inactiveBanner.visibility = View.VISIBLE
-            inactiveBanner.text = "未激活设备所有者（点此复制激活命令）：\n${FreezeManager.activateCommand(this)}"
+            inactiveBanner.text = "未激活设备所有者（点此复制激活命令）：\n${FreezeManager.activateCommand(applicationContext)}"
         }
 
         renderTagBarAndFilter()
@@ -412,7 +414,6 @@ class MainActivity : Activity() {
     private fun renderTagBarAndFilter() {
         val (tagCounts, untaggedCount) = computeTagCounts()
 
-        // 按手动排序顺序展示非空标签
         val nonEmptyTags = ArrayList<String>()
         val seen = HashSet<String>()
         for (t in orderedTags) {
@@ -535,10 +536,11 @@ class MainActivity : Activity() {
         }
         val pkg = item.packageName
         if (!inFlightPkgs.add(pkg)) return
+        val appCtx = applicationContext
 
         FreezeManager.ioExecutor.execute {
             val launched = try {
-                FreezeManager.launchApp(this, pkg)
+                FreezeManager.launchApp(appCtx, pkg)
             } finally {
                 inFlightPkgs.remove(pkg)
             }
@@ -565,10 +567,11 @@ class MainActivity : Activity() {
         }
         if (!isBatchFreezing.compareAndSet(false, true)) return
 
+        val appCtx = applicationContext
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val res = try {
-                FreezeManager.freezePackages(this, targets)
+                FreezeManager.freezePackages(appCtx, targets)
             } finally {
                 isBatchFreezing.set(false)
             }
@@ -587,7 +590,7 @@ class MainActivity : Activity() {
                     )
                 }
                 allEntries = updated.sortedWith(FreezeManager.ENTRY_COMPARATOR)
-                FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
+                FreezeManager.updateCachedUnfrozenCount(appCtx, allEntries.count { !it.isFrozen })
                 updateHeaderAndList()
                 Toast.makeText(
                     this,
@@ -605,10 +608,11 @@ class MainActivity : Activity() {
         }
         val pkg = entry.packageName
         if (!inFlightPkgs.add(pkg)) return
+        val appCtx = applicationContext
 
         FreezeManager.ioExecutor.execute {
             val ok = try {
-                if (entry.isFrozen) FreezeManager.unfreeze(this, pkg) else FreezeManager.freeze(this, pkg)
+                if (entry.isFrozen) FreezeManager.unfreeze(appCtx, pkg) else FreezeManager.freeze(appCtx, pkg)
             } finally {
                 inFlightPkgs.remove(pkg)
             }
@@ -673,14 +677,16 @@ class MainActivity : Activity() {
     }
 
     private fun exportConfigToUri(uri: Uri) {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
             val result = runCatching {
-                val json = FreezeManager.exportConfigJson(this)
-                val out = contentResolver.openOutputStream(uri, "wt")
-                    ?: contentResolver.openOutputStream(uri)
+                val json = FreezeManager.exportConfigJson(appCtx)
+                val resolver = appCtx.contentResolver
+                val out = resolver.openOutputStream(uri, "wt")
+                    ?: resolver.openOutputStream(uri)
                     ?: throw IllegalStateException("无法写入目标文件")
                 out.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                FreezeManager.getManagedPackages(this).size
+                FreezeManager.getManagedPackages(appCtx).size
             }
             mainHandler.post {
                 if (!isUiAlive()) return@post
@@ -694,9 +700,10 @@ class MainActivity : Activity() {
     }
 
     private fun importConfigFromUri(uri: Uri) {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
             val parsed = runCatching {
-                val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                val bytes = appCtx.contentResolver.openInputStream(uri)?.use { stream ->
                     val data = stream.readBytes()
                     if (data.size > MAX_CONFIG_BYTES) {
                         throw IllegalArgumentException("文件超过 2 MB，非有效配置文件")
@@ -714,9 +721,10 @@ class MainActivity : Activity() {
     }
 
     private fun exportConfigToClipboard() {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
-            val json = FreezeManager.exportConfigJson(this)
-            val count = FreezeManager.getManagedPackages(this).size
+            val json = FreezeManager.exportConfigJson(appCtx)
+            val count = FreezeManager.getManagedPackages(appCtx).size
             mainHandler.post {
                 if (!isUiAlive()) return@post
                 copyToClipboard("litefreeze-config", json)
@@ -767,12 +775,13 @@ class MainActivity : Activity() {
     }
 
     private fun executeConfigImport(config: ParsedConfig, replaceAll: Boolean) {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
-            val res = FreezeManager.importConfig(this, config, replaceAll)
+            val res = FreezeManager.importConfig(appCtx, config, replaceAll)
             mainHandler.post {
                 if (!isUiAlive()) return@post
                 if (replaceAll) {
-                    useGridView = FreezeManager.isGridView(this)
+                    useGridView = FreezeManager.isGridView(appCtx)
                     viewToggleMenuItem?.title = if (useGridView) "列表" else "网格"
                 }
                 val parts = ArrayList<String>()
@@ -791,7 +800,7 @@ class MainActivity : Activity() {
     // ---------------- 长按菜单 ----------------
 
     private fun showItemMenuDialog(entry: AppEntry) {
-        val globalMode = FreezeManager.getFreezeMode(this)
+        val globalMode = FreezeManager.getFreezeMode(applicationContext)
         val modeDesc = entry.modeOverride?.let { "独立·${it.shortName}" } ?: "跟随默认(${globalMode.shortName})"
         val tagDesc = entry.tag.ifEmpty { "未分类" }
         val typeDesc = if (entry.isSystem) "系统" else "三方"
@@ -820,7 +829,7 @@ class MainActivity : Activity() {
     }
 
     private fun showPerAppModeDialog(entry: AppEntry) {
-        val globalMode = FreezeManager.getFreezeMode(this)
+        val globalMode = FreezeManager.getFreezeMode(applicationContext)
         val options = arrayOf(
             "跟随全局默认（${globalMode.shortName}）",
             "独立指定：隐藏（最彻底，隐藏图标）",
@@ -840,8 +849,9 @@ class MainActivity : Activity() {
                     else -> null
                 }
                 dialog.dismiss()
+                val appCtx = applicationContext
                 FreezeManager.ioExecutor.execute {
-                    val ok = FreezeManager.setAppModeOverride(this, entry.packageName, target)
+                    val ok = FreezeManager.setAppModeOverride(appCtx, entry.packageName, target)
                     mainHandler.post {
                         if (!isUiAlive()) return@post
                         if (!ok) Toast.makeText(this, "模式切换失败", Toast.LENGTH_SHORT).show()
@@ -854,8 +864,9 @@ class MainActivity : Activity() {
     }
 
     private fun showPerAppTagDialog(entry: AppEntry) {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
-            val tags = FreezeManager.getAllTags(this)
+            val tags = FreezeManager.getAllTags(appCtx)
             mainHandler.post {
                 if (!isUiAlive()) return@post
                 val items = ArrayList<String>(tags.size + 2).apply {
@@ -884,8 +895,9 @@ class MainActivity : Activity() {
     }
 
     private fun updateAppTagAsync(pkg: String, tag: String) {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
-            FreezeManager.setAppTag(this, pkg, tag)
+            FreezeManager.setAppTag(appCtx, pkg, tag)
             mainHandler.post {
                 if (isUiAlive()) refreshSinglePackage(pkg)
             }
@@ -897,12 +909,13 @@ class MainActivity : Activity() {
             .setTitle("移出冷冻室")
             .setMessage("移出「${entry.label}」并自动解冻？")
             .setPositiveButton("确定") { _, _ ->
+                val appCtx = applicationContext
                 FreezeManager.ioExecutor.execute {
-                    FreezeManager.removeManagedPackage(this, entry.packageName)
+                    FreezeManager.removeManagedPackage(appCtx, entry.packageName)
                     mainHandler.post {
                         if (!isUiAlive()) return@post
                         allEntries = allEntries.filterNot { it.packageName == entry.packageName }
-                        FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
+                        FreezeManager.updateCachedUnfrozenCount(appCtx, allEntries.count { !it.isFrozen })
                         updateHeaderAndList()
                     }
                 }
@@ -911,13 +924,14 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 添加应用弹窗 ----------------
+    // ---------------- 添加应用弹窗（图标仅进内存不写盘） ----------------
 
     private fun showAddAppsDialog() {
         Toast.makeText(this, "正在扫描应用…", Toast.LENGTH_SHORT).show()
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
-            val initialManaged = FreezeManager.getManagedPackages(this)
-            val allApps = FreezeManager.loadPickerApps(this)
+            val initialManaged = FreezeManager.getManagedPackages(appCtx)
+            val allApps = FreezeManager.loadPickerApps(appCtx)
             val comparator = compareByDescending<PickerApp> { it.packageName in initialManaged }
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label }
             val userApps = allApps.filter { !it.isSystem }.sortedWith(comparator)
@@ -1041,7 +1055,7 @@ class MainActivity : Activity() {
                         }
 
                         val item = getItem(position)
-                        bindIcon(holder.icon, item.packageName, frozen = false)
+                        bindIcon(holder.icon, item.packageName, frozen = false, persistToDisk = false)
                         holder.nameTv.text = item.label
                         holder.pkgTv.text = item.packageName
                         holder.cb.isChecked = item.packageName in draftSelected
@@ -1151,7 +1165,7 @@ class MainActivity : Activity() {
 
                         FreezeManager.ioExecutor.execute {
                             val res = FreezeManager.applyManagedEdits(
-                                context = this,
+                                context = appCtx,
                                 toAdd = toAdd,
                                 toRemove = toRemove,
                                 activeTagScope = activeTag,
@@ -1212,13 +1226,14 @@ class MainActivity : Activity() {
     // ---------------- 全局设置与标签手动排序管理 ----------------
 
     private fun showGlobalModeDialog() {
+        val appCtx = applicationContext
         val modes = FreezeMode.entries.toTypedArray()
         val labels = modes.map { it.title }.toTypedArray()
-        val current = modes.indexOf(FreezeManager.getFreezeMode(this))
+        val current = modes.indexOf(FreezeManager.getFreezeMode(appCtx))
         AlertDialog.Builder(this)
             .setTitle("全局默认冻结模式")
             .setSingleChoiceItems(labels, current) { dialog, which ->
-                FreezeManager.setFreezeMode(this, modes[which])
+                FreezeManager.setFreezeMode(appCtx, modes[which])
                 Toast.makeText(this, "全局默认已切换为：${modes[which].shortName}", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
             }
@@ -1227,8 +1242,9 @@ class MainActivity : Activity() {
     }
 
     private fun showTagManagerDialog() {
+        val appCtx = applicationContext
         FreezeManager.ioExecutor.execute {
-            val tags = FreezeManager.getAllTags(this)
+            val tags = FreezeManager.getAllTags(appCtx)
             mainHandler.post {
                 if (!isUiAlive()) return@post
                 val (tagCounts, _) = computeTagCounts()
@@ -1268,7 +1284,7 @@ class MainActivity : Activity() {
                     val snapshot = workingTags.toList()
                     orderDirty = false
                     FreezeManager.ioExecutor.execute {
-                        val saved = FreezeManager.setTagOrder(this, snapshot)
+                        val saved = FreezeManager.setTagOrder(appCtx, snapshot)
                         mainHandler.post {
                             if (!isUiAlive()) return@post
                             orderedTags = saved
@@ -1323,7 +1339,7 @@ class MainActivity : Activity() {
                                     persistDraftOrderIfDirty {
                                         managerDialog?.dismiss()
                                         FreezeManager.ioExecutor.execute {
-                                            FreezeManager.deleteTag(this, target)
+                                            FreezeManager.deleteTag(appCtx, target)
                                             mainHandler.post {
                                                 if (!isUiAlive()) return@post
                                                 if (selectedTag == target) selectedTag = TAG_ALL
@@ -1449,9 +1465,7 @@ class MainActivity : Activity() {
                 managerDialog = AlertDialog.Builder(this)
                     .setTitle("管理标签与排序")
                     .setView(container)
-                    .setPositiveButton("保存") { _, _ ->
-                        persistDraftOrderIfDirty()
-                    }
+                    .setPositiveButton("保存") { _, _ -> persistDraftOrderIfDirty() }
                     .setNeutralButton("+ 新建") { _, _ ->
                         persistDraftOrderIfDirty {
                             showCreateTagDialog {
@@ -1482,8 +1496,9 @@ class MainActivity : Activity() {
             .setPositiveButton("创建") { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isEmpty()) return@setPositiveButton
+                val appCtx = applicationContext
                 FreezeManager.ioExecutor.execute {
-                    FreezeManager.addCustomTag(this, name)
+                    FreezeManager.addCustomTag(appCtx, name)
                     mainHandler.post {
                         if (isUiAlive()) onCreated(name)
                     }
@@ -1512,8 +1527,9 @@ class MainActivity : Activity() {
                     onDone?.invoke()
                     return@setPositiveButton
                 }
+                val appCtx = applicationContext
                 FreezeManager.ioExecutor.execute {
-                    val renamed = FreezeManager.renameTag(this, oldTag, newName)
+                    val renamed = FreezeManager.renameTag(appCtx, oldTag, newName)
                     mainHandler.post {
                         if (!isUiAlive()) return@post
                         if (renamed) {
@@ -1537,8 +1553,9 @@ class MainActivity : Activity() {
             .setTitle("安全解除设备所有者")
             .setMessage("此操作会先自动解冻所有应用，再清除设备所有者权限，之后可正常卸载本应用。确定继续？")
             .setPositiveButton("确认解除") { _, _ ->
+                val appCtx = applicationContext
                 FreezeManager.ioExecutor.execute {
-                    val ok = FreezeManager.clearDeviceOwnerSafely(this)
+                    val ok = FreezeManager.clearDeviceOwnerSafely(appCtx)
                     mainHandler.post {
                         if (!isUiAlive()) return@post
                         Toast.makeText(this, if (ok) "已安全解除，所有应用已解冻" else "解除失败", Toast.LENGTH_LONG).show()
@@ -1550,9 +1567,9 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 图标绑定（不可变双位图 + 磁盘缓存 + 零竞态回填） ----------------
+    // ---------------- 图标绑定（不可变双位图 + 仅受管落盘） ----------------
 
-    private fun bindIcon(iconView: ImageView, pkg: String, frozen: Boolean) {
+    private fun bindIcon(iconView: ImageView, pkg: String, frozen: Boolean, persistToDisk: Boolean) {
         val tagKey = "$pkg|$frozen"
         iconView.colorFilter = null
         iconView.tag = tagKey
@@ -1569,10 +1586,11 @@ class MainActivity : Activity() {
         if (pkg in failedIcons) return
 
         if (loadingIcons.add(pkg)) {
+            val appCtx = applicationContext
             val targetPx = iconSizePx
             FreezeManager.ioExecutor.execute {
                 val bitmaps = try {
-                    FreezeManager.loadAppIconBitmaps(this, pkg, targetPx)
+                    FreezeManager.loadAppIconBitmaps(appCtx, pkg, targetPx, persistToDisk)
                 } finally {
                     loadingIcons.remove(pkg)
                 }
@@ -1674,7 +1692,7 @@ class MainActivity : Activity() {
             }
 
             val item = getItem(position)
-            bindIcon(holder.icon, item.packageName, item.isFrozen)
+            bindIcon(holder.icon, item.packageName, item.isFrozen, persistToDisk = true)
             holder.activeDot.visibility = if (item.isFrozen) View.GONE else View.VISIBLE
 
             if (item.modeOverride != null) {
@@ -1750,7 +1768,7 @@ class MainActivity : Activity() {
             }
 
             val item = getItem(position)
-            bindIcon(holder.icon, item.packageName, item.isFrozen)
+            bindIcon(holder.icon, item.packageName, item.isFrozen, persistToDisk = true)
             holder.nameTv.text = item.label
             holder.nameTv.alpha = if (item.isFrozen) 0.65f else 1.0f
             holder.nameTv.setTypeface(null, if (item.isFrozen) Typeface.NORMAL else Typeface.BOLD)
