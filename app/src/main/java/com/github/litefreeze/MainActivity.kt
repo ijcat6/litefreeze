@@ -6,10 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -49,11 +46,13 @@ import java.util.concurrent.atomic.AtomicInteger
 class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val iconCache = LruCache<String, Drawable>(100)
+    private val iconCache = object : LruCache<String, IconBitmaps>(MAX_ICON_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: IconBitmaps): Int = value.byteCount
+    }
     private val loadingIcons = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val failedIcons = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val inFlightPkgs = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val isBatchFreezing = AtomicBoolean(false)
-    private val frozenColorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
     private val refreshGen = AtomicInteger(0)
 
     private lateinit var inactiveBanner: TextView
@@ -69,11 +68,14 @@ class MainActivity : Activity() {
 
     private var allEntries: List<AppEntry> = emptyList()
     private var displayedEntries: List<AppEntry> = emptyList()
+    private var orderedTags: List<String> = emptyList()
     private var selectedTag: String = TAG_ALL
     private var useGridView: Boolean = true
     private var isDeviceOwnerActive: Boolean = false
     private var lastSyncedExternalVersion: Long = -1L
+    private var iconSizePx: Int = 112
     private var viewToggleMenuItem: MenuItem? = null
+    private var activePickerRefresh: Runnable? = null
 
     private val mainIconRefreshRunnable = Runnable {
         if (isUiAlive()) {
@@ -85,6 +87,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         useGridView = FreezeManager.isGridView(this)
         selectedTag = savedInstanceState?.getString(STATE_SELECTED_TAG) ?: TAG_ALL
+        iconSizePx = dp(42).coerceIn(72, 128)
         title = "LiteFreeze"
 
         val overlayRoot = FrameLayout(this).apply {
@@ -243,7 +246,6 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        // 仅当通知栏磁贴等外部入口修改了状态时触发同步，避免关闭普通弹窗触发多余重扫
         if (hasFocus && lastSyncedExternalVersion != FreezeManager.getExternalChangeVersion()) {
             refreshAllData()
         }
@@ -252,12 +254,14 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            iconCache.evictAll()
+        when {
+            level >= TRIM_MEMORY_BACKGROUND -> iconCache.evictAll()
+            level >= TRIM_MEMORY_UI_HIDDEN -> iconCache.trimToSize(iconCache.maxSize() / 2)
         }
     }
 
     override fun onDestroy() {
+        activePickerRefresh = null
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -271,7 +275,7 @@ class MainActivity : Activity() {
         }
         menu.add(0, MENU_BACKUP, 2, "导入 / 导出配置")
         menu.add(0, MENU_GLOBAL_MODE, 3, "全局默认模式")
-        menu.add(0, MENU_MANAGE_TAGS, 4, "管理标签")
+        menu.add(0, MENU_MANAGE_TAGS, 4, "管理标签（排序）")
         menu.add(0, MENU_REFRESH, 5, "刷新状态")
         menu.add(0, MENU_CLEAR_DO, 6, "安全解除设备所有者")
         return true
@@ -331,15 +335,18 @@ class MainActivity : Activity() {
     // ---------------- 数据刷新（全量 + 单包增量） ----------------
 
     private fun refreshAllData() {
+        failedIcons.clear()
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val isDo = FreezeManager.isDeviceOwner(this)
             val loaded = FreezeManager.loadManagedEntries(this)
+            val tags = FreezeManager.getAllTags(this)
             val extVer = FreezeManager.getExternalChangeVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 isDeviceOwnerActive = isDo
                 allEntries = loaded
+                orderedTags = tags
                 lastSyncedExternalVersion = extVer
                 updateHeaderAndList()
             }
@@ -347,9 +354,11 @@ class MainActivity : Activity() {
     }
 
     private fun refreshSinglePackage(pkg: String) {
+        failedIcons.remove(pkg)
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val updated = FreezeManager.loadSingleEntry(this, pkg)
+            val tags = FreezeManager.getAllTags(this)
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 val next = allEntries.toMutableList()
@@ -362,6 +371,7 @@ class MainActivity : Activity() {
                     next.add(updated)
                 }
                 allEntries = next.sortedWith(FreezeManager.ENTRY_COMPARATOR)
+                orderedTags = tags
                 FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                 updateHeaderAndList()
             }
@@ -386,7 +396,7 @@ class MainActivity : Activity() {
         renderTagBarAndFilter()
     }
 
-    private fun renderTagBarAndFilter() {
+    private fun computeTagCounts(): Pair<LinkedHashMap<String, Int>, Int> {
         val tagCounts = LinkedHashMap<String, Int>()
         var untaggedCount = 0
         for (entry in allEntries) {
@@ -396,8 +406,22 @@ class MainActivity : Activity() {
                 tagCounts[entry.tag] = (tagCounts[entry.tag] ?: 0) + 1
             }
         }
+        return tagCounts to untaggedCount
+    }
 
-        val nonEmptyTags = tagCounts.keys.sorted()
+    private fun renderTagBarAndFilter() {
+        val (tagCounts, untaggedCount) = computeTagCounts()
+
+        // 按手动排序顺序展示非空标签
+        val nonEmptyTags = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (t in orderedTags) {
+            if (tagCounts.containsKey(t) && seen.add(t)) {
+                nonEmptyTags.add(t)
+            }
+        }
+        tagCounts.keys.filterNot { it in seen }.sorted().forEach { nonEmptyTags.add(it) }
+
         if (selectedTag != TAG_ALL && selectedTag != TAG_UNTAGGED && !tagCounts.containsKey(selectedTag)) {
             selectedTag = TAG_ALL
         }
@@ -495,10 +519,14 @@ class MainActivity : Activity() {
                     renderTagBarAndFilter()
                 }
             }
+            setOnLongClickListener {
+                showTagManagerDialog()
+                true
+            }
         }
     }
 
-    // ---------------- 应用操作（防连点 + 零冗余重扫） ----------------
+    // ---------------- 应用操作（防连点 + 原地增量更新） ----------------
 
     private fun onAppTapped(item: AppEntry) {
         if (!isDeviceOwnerActive && item.isFrozen) {
@@ -546,7 +574,6 @@ class MainActivity : Activity() {
             }
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
-                // 原地增量更新内存列表，避免重扫所有已冻结应用
                 val updated = ArrayList<AppEntry>(allEntries.size)
                 for (entry in allEntries) {
                     if (entry.packageName in res.prunedDead) continue
@@ -979,6 +1006,7 @@ class MainActivity : Activity() {
                                 setPadding(dp(2), dp(6), dp(2), dp(6))
                             }
                             val icon = ImageView(this@MainActivity).apply {
+                                scaleType = ImageView.ScaleType.FIT_CENTER
                                 layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
                             }
                             val textCol = LinearLayout(this@MainActivity).apply {
@@ -1013,7 +1041,7 @@ class MainActivity : Activity() {
                         }
 
                         val item = getItem(position)
-                        bindIcon(holder.icon, item.packageName, frozen = false, refreshRunnable = pickerIconRefresh)
+                        bindIcon(holder.icon, item.packageName, frozen = false)
                         holder.nameTv.text = item.label
                         holder.pkgTv.text = item.packageName
                         holder.cb.isChecked = item.packageName in draftSelected
@@ -1143,10 +1171,16 @@ class MainActivity : Activity() {
                         }
                     }
                     .setNegativeButton("取消", null)
-                    .setOnDismissListener { mainHandler.removeCallbacks(pickerIconRefresh) }
+                    .setOnDismissListener {
+                        mainHandler.removeCallbacks(pickerIconRefresh)
+                        if (activePickerRefresh === pickerIconRefresh) {
+                            activePickerRefresh = null
+                        }
+                    }
                     .create()
 
                 dialogRef = dialog
+                activePickerRefresh = pickerIconRefresh
                 updatePickerState()
                 dialog.show()
             }
@@ -1175,7 +1209,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------- 全局设置弹窗 ----------------
+    // ---------------- 全局设置与标签手动排序管理 ----------------
 
     private fun showGlobalModeDialog() {
         val modes = FreezeMode.entries.toTypedArray()
@@ -1197,36 +1231,238 @@ class MainActivity : Activity() {
             val tags = FreezeManager.getAllTags(this)
             mainHandler.post {
                 if (!isUiAlive()) return@post
-                val builder = AlertDialog.Builder(this)
-                    .setTitle("管理标签")
-                    .setNeutralButton("+ 新建标签") { _, _ -> showCreateTagDialog { refreshAllData() } }
-                    .setPositiveButton("关闭", null)
+                val (tagCounts, _) = computeTagCounts()
+                val workingTags = tags.toMutableList()
+                var orderDirty = false
 
-                if (tags.isEmpty()) {
-                    builder.setMessage("暂无自定义标签，点击左下角新建。")
-                } else {
-                    builder.setItems(tags.toTypedArray()) { _, which ->
-                        val target = tags[which]
-                        AlertDialog.Builder(this)
-                            .setTitle("标签「$target」")
-                            .setItems(arrayOf("重命名标签", "删除标签（仅清除归类）")) { _, action ->
-                                if (action == 0) {
-                                    showRenameTagDialog(target)
-                                } else {
-                                    FreezeManager.ioExecutor.execute {
-                                        FreezeManager.deleteTag(this, target)
-                                        mainHandler.post {
-                                            if (!isUiAlive()) return@post
-                                            if (selectedTag == target) selectedTag = TAG_ALL
-                                            refreshAllData()
+                if (workingTags.isEmpty()) {
+                    AlertDialog.Builder(this)
+                        .setTitle("管理标签")
+                        .setMessage("暂无自定义标签，点击左下角新建。")
+                        .setNeutralButton("+ 新建标签") { _, _ ->
+                            showCreateTagDialog {
+                                refreshAllData()
+                                showTagManagerDialog()
+                            }
+                        }
+                        .setPositiveButton("关闭", null)
+                        .show()
+                    return@post
+                }
+
+                val hintTv = TextView(this).apply {
+                    text = "点右侧 ↑ / ↓ 调整顺序，点标签名可置顶、重命名或删除"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    alpha = 0.65f
+                    setPadding(dp(16), dp(8), dp(16), dp(4))
+                }
+                val lv = ListView(this).apply { dividerHeight = 1 }
+                lateinit var tagAdapter: BaseAdapter
+                var managerDialog: AlertDialog? = null
+
+                fun persistDraftOrderIfDirty(after: (() -> Unit)? = null) {
+                    if (!orderDirty) {
+                        after?.invoke()
+                        return
+                    }
+                    val snapshot = workingTags.toList()
+                    orderDirty = false
+                    FreezeManager.ioExecutor.execute {
+                        val saved = FreezeManager.setTagOrder(this, snapshot)
+                        mainHandler.post {
+                            if (!isUiAlive()) return@post
+                            orderedTags = saved
+                            renderTagBarAndFilter()
+                            after?.invoke()
+                        }
+                    }
+                }
+
+                fun openTagActions(position: Int) {
+                    val target = workingTags.getOrNull(position) ?: return
+                    val actions = ArrayList<String>()
+                    val codes = ArrayList<Int>()
+                    if (position > 0) {
+                        actions.add("移到最前（置顶）")
+                        codes.add(0)
+                    }
+                    if (position < workingTags.lastIndex) {
+                        actions.add("移到最后（置底）")
+                        codes.add(1)
+                    }
+                    actions.add("重命名标签")
+                    codes.add(2)
+                    actions.add("删除标签（仅清除归类）")
+                    codes.add(3)
+
+                    AlertDialog.Builder(this)
+                        .setTitle("标签「$target」")
+                        .setItems(actions.toTypedArray()) { _, which ->
+                            when (codes[which]) {
+                                0 -> {
+                                    workingTags.removeAt(position)
+                                    workingTags.add(0, target)
+                                    orderDirty = true
+                                    tagAdapter.notifyDataSetChanged()
+                                }
+                                1 -> {
+                                    workingTags.removeAt(position)
+                                    workingTags.add(target)
+                                    orderDirty = true
+                                    tagAdapter.notifyDataSetChanged()
+                                }
+                                2 -> {
+                                    persistDraftOrderIfDirty {
+                                        managerDialog?.dismiss()
+                                        showRenameTagDialog(target) {
+                                            showTagManagerDialog()
+                                        }
+                                    }
+                                }
+                                3 -> {
+                                    persistDraftOrderIfDirty {
+                                        managerDialog?.dismiss()
+                                        FreezeManager.ioExecutor.execute {
+                                            FreezeManager.deleteTag(this, target)
+                                            mainHandler.post {
+                                                if (!isUiAlive()) return@post
+                                                if (selectedTag == target) selectedTag = TAG_ALL
+                                                refreshAllData()
+                                                showTagManagerDialog()
+                                            }
                                         }
                                     }
                                 }
                             }
-                            .show()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+
+                tagAdapter = object : BaseAdapter() {
+                    override fun getCount(): Int = workingTags.size
+                    override fun getItem(position: Int): String = workingTags[position]
+                    override fun getItemId(position: Int): Long = position.toLong()
+
+                    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                        val holder: TagOrderHolder
+                        val row: LinearLayout
+                        if (convertView == null) {
+                            row = LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(dp(12), dp(6), dp(8), dp(6))
+                            }
+                            val indexTv = TextView(this@MainActivity).apply {
+                                width = dp(24)
+                                gravity = Gravity.CENTER
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                alpha = 0.55f
+                            }
+                            val nameCol = LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dp(6), dp(4), dp(8), dp(4))
+                            }
+                            val nameTv = TextView(this@MainActivity).apply {
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            }
+                            val countTv = TextView(this@MainActivity).apply {
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                                alpha = 0.6f
+                            }
+                            nameCol.addView(nameTv)
+                            nameCol.addView(countTv)
+
+                            val upBtn = TextView(this@MainActivity).apply {
+                                text = "↑"
+                                gravity = Gravity.CENTER
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                                setTypeface(null, Typeface.BOLD)
+                                setPadding(dp(12), dp(8), dp(12), dp(8))
+                            }
+                            val downBtn = TextView(this@MainActivity).apply {
+                                text = "↓"
+                                gravity = Gravity.CENTER
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                                setTypeface(null, Typeface.BOLD)
+                                setPadding(dp(12), dp(8), dp(12), dp(8))
+                            }
+
+                            row.addView(indexTv)
+                            row.addView(nameCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                            row.addView(upBtn)
+                            row.addView(downBtn)
+
+                            holder = TagOrderHolder(indexTv, nameCol, nameTv, countTv, upBtn, downBtn)
+                            row.tag = holder
+                        } else {
+                            row = convertView as LinearLayout
+                            holder = row.tag as TagOrderHolder
+                        }
+
+                        val tag = getItem(position)
+                        val count = tagCounts[tag] ?: 0
+                        holder.indexTv.text = (position + 1).toString()
+                        holder.nameTv.text = tag
+                        holder.countTv.text = if (count > 0) "$count 个应用" else "空标签"
+                        holder.nameCol.setOnClickListener { openTagActions(position) }
+
+                        val canUp = position > 0
+                        val canDown = position < workingTags.lastIndex
+                        holder.upBtn.isEnabled = canUp
+                        holder.upBtn.alpha = if (canUp) 1f else 0.25f
+                        holder.upBtn.setOnClickListener {
+                            if (position > 0) {
+                                val prev = workingTags[position - 1]
+                                workingTags[position - 1] = workingTags[position]
+                                workingTags[position] = prev
+                                orderDirty = true
+                                tagAdapter.notifyDataSetChanged()
+                            }
+                        }
+
+                        holder.downBtn.isEnabled = canDown
+                        holder.downBtn.alpha = if (canDown) 1f else 0.25f
+                        holder.downBtn.setOnClickListener {
+                            if (position < workingTags.lastIndex) {
+                                val next = workingTags[position + 1]
+                                workingTags[position + 1] = workingTags[position]
+                                workingTags[position] = next
+                                orderDirty = true
+                                tagAdapter.notifyDataSetChanged()
+                            }
+                        }
+                        return row
                     }
                 }
-                builder.show()
+
+                lv.adapter = tagAdapter
+                val listHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceIn(dp(180), dp(400))
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(hintTv)
+                    addView(lv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, listHeight))
+                }
+
+                managerDialog = AlertDialog.Builder(this)
+                    .setTitle("管理标签与排序")
+                    .setView(container)
+                    .setPositiveButton("保存") { _, _ ->
+                        persistDraftOrderIfDirty()
+                    }
+                    .setNeutralButton("+ 新建") { _, _ ->
+                        persistDraftOrderIfDirty {
+                            showCreateTagDialog {
+                                refreshAllData()
+                                showTagManagerDialog()
+                            }
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .create()
+                managerDialog?.show()
             }
         }
     }
@@ -1257,7 +1493,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun showRenameTagDialog(oldTag: String) {
+    private fun showRenameTagDialog(oldTag: String, onDone: (() -> Unit)? = null) {
         val input = EditText(this).apply {
             setText(oldTag)
             setSelection(oldTag.length)
@@ -1272,7 +1508,10 @@ class MainActivity : Activity() {
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
                 val newName = input.text.toString().trim()
-                if (newName.isEmpty() || newName == oldTag) return@setPositiveButton
+                if (newName.isEmpty() || newName == oldTag) {
+                    onDone?.invoke()
+                    return@setPositiveButton
+                }
                 FreezeManager.ioExecutor.execute {
                     val renamed = FreezeManager.renameTag(this, oldTag, newName)
                     mainHandler.post {
@@ -1281,10 +1520,11 @@ class MainActivity : Activity() {
                             if (selectedTag == oldTag) selectedTag = newName
                             refreshAllData()
                         }
+                        onDone?.invoke()
                     }
                 }
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton("取消") { _, _ -> onDone?.invoke() }
             .show()
     }
 
@@ -1310,45 +1550,55 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 图标加载（支持已隐藏包 + 有界缓存 + 防抖合批） ----------------
+    // ---------------- 图标绑定（不可变双位图 + 磁盘缓存 + 零竞态回填） ----------------
 
-    private fun bindIcon(
-        iconView: ImageView,
-        pkg: String,
-        frozen: Boolean,
-        refreshRunnable: Runnable = mainIconRefreshRunnable
-    ) {
-        iconView.colorFilter = if (frozen) frozenColorFilter else null
-        iconView.alpha = if (frozen) 0.55f else 1.0f
-        iconView.tag = pkg
+    private fun bindIcon(iconView: ImageView, pkg: String, frozen: Boolean) {
+        val tagKey = "$pkg|$frozen"
+        iconView.colorFilter = null
+        iconView.tag = tagKey
 
         val cached = iconCache.get(pkg)
         if (cached != null) {
-            iconView.setImageDrawable(cached)
+            iconView.setImageBitmap(if (frozen) cached.gray else cached.color)
+            iconView.alpha = if (frozen) 0.65f else 1.0f
             return
         }
 
         iconView.setImageResource(R.drawable.ic_launcher)
+        iconView.alpha = if (frozen) 0.45f else 0.7f
+        if (pkg in failedIcons) return
+
         if (loadingIcons.add(pkg)) {
+            val targetPx = iconSizePx
             FreezeManager.ioExecutor.execute {
-                val drawable = try {
-                    FreezeManager.loadAppIcon(this, pkg)
+                val bitmaps = try {
+                    FreezeManager.loadAppIconBitmaps(this, pkg, targetPx)
                 } finally {
                     loadingIcons.remove(pkg)
                 }
-                if (drawable != null) {
-                    iconCache.put(pkg, drawable)
-                    mainHandler.post {
-                        if (!isUiAlive()) return@post
-                        if (iconView.tag == pkg) {
-                            iconView.setImageDrawable(drawable)
-                        } else {
-                            mainHandler.removeCallbacks(refreshRunnable)
-                            mainHandler.postDelayed(refreshRunnable, 60L)
+                mainHandler.post {
+                    if (!isUiAlive()) return@post
+                    if (bitmaps != null) {
+                        iconCache.put(pkg, bitmaps)
+                        if (iconView.tag == tagKey) {
+                            iconView.setImageBitmap(if (frozen) bitmaps.gray else bitmaps.color)
+                            iconView.alpha = if (frozen) 0.65f else 1.0f
                         }
+                        scheduleIconRefresh()
+                    } else {
+                        failedIcons.add(pkg)
                     }
                 }
             }
+        }
+    }
+
+    private fun scheduleIconRefresh() {
+        mainHandler.removeCallbacks(mainIconRefreshRunnable)
+        mainHandler.postDelayed(mainIconRefreshRunnable, 50L)
+        activePickerRefresh?.let { pickerCb ->
+            mainHandler.removeCallbacks(pickerCb)
+            mainHandler.postDelayed(pickerCb, 50L)
         }
     }
 
@@ -1373,6 +1623,7 @@ class MainActivity : Activity() {
                     layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
                 }
                 val icon = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
                     layoutParams = FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER)
                 }
                 val activeDot = View(this@MainActivity).apply {
@@ -1457,6 +1708,7 @@ class MainActivity : Activity() {
                     setPadding(dp(12), dp(7), dp(12), dp(7))
                 }
                 val icon = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
                     layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
                 }
                 val nameTv = TextView(this@MainActivity).apply {
@@ -1561,8 +1813,18 @@ class MainActivity : Activity() {
         val actionPill: TextView
     )
 
+    private class TagOrderHolder(
+        val indexTv: TextView,
+        val nameCol: LinearLayout,
+        val nameTv: TextView,
+        val countTv: TextView,
+        val upBtn: TextView,
+        val downBtn: TextView
+    )
+
     companion object {
         private const val GRID_COLUMNS = 5
+        private const val MAX_ICON_CACHE_BYTES = 6 * 1024 * 1024
         private const val MAX_CONFIG_BYTES = 2 * 1024 * 1024
 
         private const val MENU_TOGGLE_VIEW = 1

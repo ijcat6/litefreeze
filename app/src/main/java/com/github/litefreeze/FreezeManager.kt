@@ -7,9 +7,17 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.drawable.Drawable
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -23,6 +31,10 @@ import java.util.concurrent.atomic.AtomicLong
 enum class FreezeMode(val title: String, val shortName: String) {
     HIDE("隐藏（彻底屏蔽后台与图标）", "隐藏"),
     SUSPEND("停用（保留灰显图标，禁止运行）", "停用")
+}
+
+data class IconBitmaps(val color: Bitmap, val gray: Bitmap) {
+    val byteCount: Int get() = color.allocationByteCount + gray.allocationByteCount
 }
 
 data class AppEntry(
@@ -96,12 +108,16 @@ object FreezeManager {
     private const val KEY_MANAGED = "managed_packages"
     private const val KEY_MODE = "freeze_mode"
     private const val KEY_CUSTOM_TAGS = "custom_tags"
+    private const val KEY_TAG_ORDER = "tag_order_json"
     private const val KEY_GRID_VIEW = "use_grid_view"
     private const val KEY_CACHED_UNFROZEN = "cached_unfrozen_count"
     private const val KEY_CACHED_IS_DO = "cached_is_device_owner"
 
     private const val CONFIG_VERSION = 2
+    private const val DEFAULT_ICON_PX = 112
     private val DEFAULT_TAGS = listOf("低频", "购物", "社交", "系统")
+
+    private val GRAY_FILTER = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
 
     // 硬保护列表：禁止冻结极易导致非 Root 设备失控的核心组件
     private val CORE_PROTECTED_PACKAGES = setOf(
@@ -196,14 +212,149 @@ object FreezeManager {
         mainPrefs(context).edit().putBoolean(KEY_GRID_VIEW, grid).apply()
     }
 
+    // ---------------- 图标双位图生成 + 磁盘缓存 ----------------
+
+    private fun iconCacheFile(context: Context, pkg: String): File {
+        val safe = pkg.replace('/', '_').replace('\\', '_').replace("..", "_")
+        return File(File(context.applicationContext.cacheDir, "icons"), "$safe.png")
+    }
+
+    private fun deleteIconCacheFile(context: Context, pkg: String) {
+        runCatching {
+            val file = iconCacheFile(context, pkg)
+            if (file.exists()) file.delete()
+        }
+    }
+
+    private fun decodeDiskBitmap(file: File): Bitmap? {
+        if (!file.exists()) return null
+        val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        if (bmp == null) {
+            runCatching { file.delete() }
+        }
+        return bmp
+    }
+
+    private fun saveIconToDisk(file: File, bmp: Bitmap) {
+        runCatching {
+            file.parentFile?.let { if (!it.exists()) it.mkdirs() }
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            FileOutputStream(tmp).use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable.mutate()
+        val iw = copy.intrinsicWidth
+        val ih = copy.intrinsicHeight
+        if (iw > 0 && ih > 0 && iw != ih) {
+            val scale = sizePx.toFloat() / maxOf(iw, ih)
+            val w = (iw * scale).toInt().coerceAtLeast(1)
+            val h = (ih * scale).toInt().coerceAtLeast(1)
+            val left = (sizePx - w) / 2
+            val top = (sizePx - h) / 2
+            copy.setBounds(left, top, left + w, top + h)
+        } else {
+            copy.setBounds(0, 0, sizePx, sizePx)
+        }
+        copy.draw(canvas)
+        return bmp
+    }
+
+    private fun toGrayscale(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = GRAY_FILTER
+        }
+        canvas.drawBitmap(src, 0f, 0f, paint)
+        return out
+    }
+
     /**
-     * 安全加载应用图标（支持已隐藏应用，避免退回占位图标）。
+     * 加载不可变彩色 + 灰度双位图：
+     * - 隐藏态优先读取本地磁盘缓存，规避系统屏蔽隐藏包资源
+     * - 正常态按 APK 修改时间自动刷新磁盘缓存
+     * - 灰度图直接固化 RGB 像素，彻底避免 AdaptiveIconDrawable/ColorFilter 失效
      */
     @Suppress("DEPRECATION")
-    fun loadAppIcon(context: Context, pkg: String): Drawable? = runCatching {
+    fun loadAppIconBitmaps(context: Context, pkg: String, sizePx: Int = DEFAULT_ICON_PX): IconBitmaps? {
+        val safeSize = sizePx.coerceIn(72, 144)
         val pm = context.packageManager
-        pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES).loadIcon(pm)
-    }.getOrNull()
+        val cacheFile = iconCacheFile(context, pkg)
+
+        val info = runCatching {
+            pm.getApplicationInfo(
+                pkg,
+                PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.MATCH_DISABLED_COMPONENTS
+            )
+        }.getOrNull()
+
+        if (info == null) {
+            val diskBmp = decodeDiskBitmap(cacheFile) ?: return null
+            return IconBitmaps(diskBmp, toGrayscale(diskBmp))
+        }
+
+        val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
+        if (!installed) {
+            decodeDiskBitmap(cacheFile)?.let { return IconBitmaps(it, toGrayscale(it)) }
+        } else if (cacheFile.exists()) {
+            val apkModified = runCatching {
+                info.sourceDir?.let { File(it).lastModified() } ?: 0L
+            }.getOrDefault(0L)
+            if (apkModified <= 0L || cacheFile.lastModified() >= apkModified) {
+                decodeDiskBitmap(cacheFile)?.let { return IconBitmaps(it, toGrayscale(it)) }
+            }
+        }
+
+        val loaded = runCatching { info.loadIcon(pm) }.getOrNull()
+            ?: runCatching { pm.getApplicationIcon(info) }.getOrNull()
+            ?: runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
+            ?: runCatching {
+                val intent = Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setPackage(pkg)
+                pm.queryIntentActivities(
+                    intent,
+                    PackageManager.MATCH_ALL or
+                        PackageManager.MATCH_DISABLED_COMPONENTS or
+                        PackageManager.MATCH_UNINSTALLED_PACKAGES
+                ).firstOrNull()?.loadIcon(pm)
+            }.getOrNull()
+
+        if (loaded == null) {
+            val diskBmp = decodeDiskBitmap(cacheFile) ?: return null
+            return IconBitmaps(diskBmp, toGrayscale(diskBmp))
+        }
+
+        val defaultState = runCatching { pm.defaultActivityIcon.constantState }.getOrNull()
+        val isFallbackRobot = defaultState != null &&
+            loaded.constantState == defaultState &&
+            info.icon != 0
+
+        if (isFallbackRobot && cacheFile.exists()) {
+            decodeDiskBitmap(cacheFile)?.let { return IconBitmaps(it, toGrayscale(it)) }
+        }
+
+        val colorBmp = runCatching { drawableToBitmap(loaded, safeSize) }.getOrNull() ?: return null
+        if (!isFallbackRobot) {
+            saveIconToDisk(cacheFile, colorBmp)
+        }
+        return IconBitmaps(colorBmp, toGrayscale(colorBmp))
+    }
+
+    private fun ensureIconCachedBeforeHide(context: Context, pkg: String) {
+        if (!iconCacheFile(context, pkg).exists()) {
+            loadAppIconBitmaps(context, pkg, DEFAULT_ICON_PX)
+        }
+    }
 
     // ---------------- 全局与单应用冻结模式 ----------------
 
@@ -241,6 +392,9 @@ object FreezeManager {
         if (alreadyMatches) return true
 
         unfreezeKnown(mgr, comp, pkg, isHidden = hidden, isSuspended = suspended)
+        if (targetMode == FreezeMode.HIDE) {
+            ensureIconCachedBeforeHide(context, pkg)
+        }
         return freezeWithMode(mgr, comp, pkg, targetMode)
     }
 
@@ -249,35 +403,95 @@ object FreezeManager {
         return FreezeMode.entries.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
     }
 
-    // ---------------- 标签管理 ----------------
+    // ---------------- 有序标签管理（支持手动排序） ----------------
+
+    private fun loadTagOrderLocked(context: Context): MutableList<String> {
+        val prefs = mainPrefs(context)
+        val raw = prefs.getString(KEY_TAG_ORDER, null)
+        val list = ArrayList<String>()
+        val seen = HashSet<String>()
+
+        if (raw != null) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val t = arr.optString(i).trim()
+                    if (t.isNotEmpty() && seen.add(t)) list.add(t)
+                }
+            }
+        } else {
+            val legacy = prefs.getStringSet(KEY_CUSTOM_TAGS, null)
+            if (legacy != null) {
+                legacy.map { it.trim() }.filter { it.isNotEmpty() }.sorted().forEach {
+                    if (seen.add(it)) list.add(it)
+                }
+            } else {
+                DEFAULT_TAGS.forEach { if (seen.add(it)) list.add(it) }
+            }
+        }
+        return list
+    }
+
+    private fun saveTagOrderLocked(editor: SharedPreferences.Editor, tags: List<String>) {
+        val dedup = LinkedHashSet<String>()
+        for (t in tags) {
+            val trimmed = t.trim()
+            if (trimmed.isNotEmpty()) dedup.add(trimmed)
+        }
+        val arr = JSONArray()
+        dedup.forEach { arr.put(it) }
+        editor.putString(KEY_TAG_ORDER, arr.toString())
+        editor.remove(KEY_CUSTOM_TAGS)
+    }
 
     fun getAllTags(context: Context): List<String> = synchronized(stateLock) {
         getAllTagsLocked(context)
     }
 
     private fun getAllTagsLocked(context: Context): List<String> {
-        val result = LinkedHashSet<String>()
-        val saved = mainPrefs(context).getStringSet(KEY_CUSTOM_TAGS, null)
-        if (saved == null) {
-            result.addAll(DEFAULT_TAGS)
-        } else {
-            saved.map { it.trim() }.filter { it.isNotEmpty() }.forEach { result.add(it) }
-        }
+        val list = loadTagOrderLocked(context)
+        val seen = list.toHashSet()
+        val extras = ArrayList<String>()
         val tPrefs = tagPrefs(context)
         for (pkg in getManagedPackagesLocked(context)) {
             val t = tPrefs.getString(pkg, null)?.trim().orEmpty()
-            if (t.isNotEmpty()) result.add(t)
+            if (t.isNotEmpty() && seen.add(t)) extras.add(t)
         }
-        return result.toList().sorted()
+        if (extras.isNotEmpty()) {
+            extras.sort()
+            list.addAll(extras)
+        }
+        return list
+    }
+
+    fun setTagOrder(context: Context, orderedTags: List<String>): List<String> = synchronized(stateLock) {
+        val current = getAllTagsLocked(context)
+        val currentSet = current.toHashSet()
+        val next = LinkedHashSet<String>()
+        for (t in orderedTags) {
+            val trimmed = t.trim()
+            if (trimmed.isNotEmpty() && trimmed in currentSet) next.add(trimmed)
+        }
+        for (t in current) {
+            next.add(t)
+        }
+        val finalOrder = next.toList()
+        val editor = mainPrefs(context).edit()
+        saveTagOrderLocked(editor, finalOrder)
+        editor.apply()
+        finalOrder
     }
 
     fun addCustomTag(context: Context, rawTag: String): Boolean {
         val tag = rawTag.trim()
         if (tag.isEmpty()) return false
         synchronized(stateLock) {
-            val current = HashSet(getAllTagsLocked(context))
-            if (current.add(tag)) {
-                mainPrefs(context).edit().putStringSet(KEY_CUSTOM_TAGS, current).apply()
+            val current = getAllTagsLocked(context).toMutableList()
+            if (!current.contains(tag)) {
+                current.add(tag)
+                val editor = mainPrefs(context).edit()
+                saveTagOrderLocked(editor, current)
+                editor.apply()
             }
         }
         return true
@@ -287,10 +501,20 @@ object FreezeManager {
         val newTag = rawNewTag.trim()
         if (newTag.isEmpty() || newTag == oldTag) return false
         synchronized(stateLock) {
-            val tags = HashSet(getAllTagsLocked(context))
-            tags.remove(oldTag)
-            tags.add(newTag)
-            mainPrefs(context).edit().putStringSet(KEY_CUSTOM_TAGS, tags).apply()
+            val tags = getAllTagsLocked(context).toMutableList()
+            val oldIdx = tags.indexOf(oldTag)
+            val existingNewIdx = tags.indexOf(newTag)
+            if (existingNewIdx >= 0) {
+                if (oldIdx >= 0) tags.removeAt(oldIdx)
+            } else if (oldIdx >= 0) {
+                // 原地替换，保持原有手动顺序
+                tags[oldIdx] = newTag
+            } else {
+                tags.add(newTag)
+            }
+            val mainEditor = mainPrefs(context).edit()
+            saveTagOrderLocked(mainEditor, tags)
+            mainEditor.apply()
 
             val tPrefs = tagPrefs(context)
             val editor = tPrefs.edit()
@@ -304,9 +528,10 @@ object FreezeManager {
 
     fun deleteTag(context: Context, tag: String) {
         synchronized(stateLock) {
-            val tags = HashSet(getAllTagsLocked(context))
-            tags.remove(tag)
-            mainPrefs(context).edit().putStringSet(KEY_CUSTOM_TAGS, tags).apply()
+            val tags = getAllTagsLocked(context).filterNot { it == tag }
+            val mainEditor = mainPrefs(context).edit()
+            saveTagOrderLocked(mainEditor, tags)
+            mainEditor.apply()
 
             val tPrefs = tagPrefs(context)
             val editor = tPrefs.edit()
@@ -326,9 +551,12 @@ object FreezeManager {
             if (tag.isEmpty()) {
                 tagPrefs(context).edit().remove(pkg).apply()
             } else {
-                val tags = HashSet(getAllTagsLocked(context))
-                if (tags.add(tag)) {
-                    mainPrefs(context).edit().putStringSet(KEY_CUSTOM_TAGS, tags).apply()
+                val tags = getAllTagsLocked(context).toMutableList()
+                if (!tags.contains(tag)) {
+                    tags.add(tag)
+                    val mainEditor = mainPrefs(context).edit()
+                    saveTagOrderLocked(mainEditor, tags)
+                    mainEditor.apply()
                 }
                 tagPrefs(context).edit().putString(pkg, tag).apply()
             }
@@ -374,6 +602,7 @@ object FreezeManager {
                 modeEditor.apply()
             }
         }
+        deadPkgs.forEach { deleteIconCacheFile(context, it) }
     }
 
     fun removeManagedPackage(context: Context, pkg: String) {
@@ -391,6 +620,7 @@ object FreezeManager {
             modePrefs(context).edit().remove(pkg).apply()
             tagPrefs(context).edit().remove(pkg).apply()
         }
+        deleteIconCacheFile(context, pkg)
     }
 
     fun applyManagedEdits(
@@ -408,6 +638,7 @@ object FreezeManager {
             if (mgr.isDeviceOwnerApp(context.packageName)) {
                 unfreezePackagesInternal(mgr, admin(context), removeList)
             }
+            removeList.forEach { deleteIconCacheFile(context, it) }
         }
 
         val addedPkgs = ArrayList<String>(validAdd.size)
@@ -446,8 +677,11 @@ object FreezeManager {
             val mainEditor = mainPrefs(context).edit()
             saveManagedLocked(mainEditor, nextManaged)
             if (tagsToEnsure.isNotEmpty()) {
-                val allTags = HashSet(getAllTagsLocked(context)).apply { addAll(tagsToEnsure) }
-                mainEditor.putStringSet(KEY_CUSTOM_TAGS, allTags)
+                val allTags = getAllTagsLocked(context).toMutableList()
+                for (t in tagsToEnsure) {
+                    if (!allTags.contains(t)) allTags.add(t)
+                }
+                saveTagOrderLocked(mainEditor, allTags)
             }
             mainEditor.apply()
             tagEditor.apply()
@@ -462,7 +696,7 @@ object FreezeManager {
         return BatchEditResult(addedPkgs.size, removedCount, frozenCount)
     }
 
-    // ---------------- JSON 配置导出 / 导入（纯 v2 按标签分组格式） ----------------
+    // ---------------- JSON 配置导出 / 导入（纯 v2 分组格式，保留手动标签顺序） ----------------
 
     private data class ExportSnapshot(
         val globalMode: FreezeMode,
@@ -522,9 +756,9 @@ object FreezeManager {
         }
 
         val groupsObj = JSONObject()
-        for (tag in grouped.keys.sorted()) {
+        for ((tag, pkgs) in grouped) {
             groupsObj.put(tag, JSONArray().apply {
-                grouped.getValue(tag).sorted().forEach { put(it) }
+                pkgs.sorted().forEach { put(it) }
             })
         }
 
@@ -574,6 +808,7 @@ object FreezeManager {
         val tags = LinkedHashSet<String>()
         val dedup = LinkedHashMap<String, ConfigAppItem>()
 
+        // 保留 JSON 文件中的 groups 键顺序作为手动标签顺序
         val groupsObj = root.getJSONObject("groups")
         val groupKeys = groupsObj.keys()
         while (groupKeys.hasNext()) {
@@ -603,7 +838,7 @@ object FreezeManager {
         ParsedConfig(
             globalMode = globalMode,
             useGridView = useGridView,
-            tags = tags.toList().sorted(),
+            tags = tags.toList(),
             apps = dedup.values.toList()
         )
     }
@@ -643,6 +878,7 @@ object FreezeManager {
 
         if (isDo && toRemove.isNotEmpty()) {
             unfreezePackagesInternal(mgr, comp, toRemove)
+            toRemove.forEach { deleteIconCacheFile(context, it) }
         }
 
         var added = 0
@@ -663,9 +899,9 @@ object FreezeManager {
             }
 
             val nextTags = if (replaceAll) {
-                HashSet(config.tags)
+                LinkedHashSet(config.tags)
             } else {
-                HashSet(getAllTagsLocked(context)).apply { addAll(config.tags) }
+                LinkedHashSet(getAllTagsLocked(context)).apply { addAll(config.tags) }
             }
 
             for (item in validItems) {
@@ -682,7 +918,7 @@ object FreezeManager {
             }
 
             saveManagedLocked(mainEditor, nextManaged)
-            mainEditor.putStringSet(KEY_CUSTOM_TAGS, nextTags)
+            saveTagOrderLocked(mainEditor, nextTags.toList())
             mainEditor.apply()
             tagEditor.apply()
             modeEditor.apply()
@@ -785,7 +1021,11 @@ object FreezeManager {
         if (isProtectedPackage(context, pkg)) return false
         val mgr = dpm(context)
         if (!mgr.isDeviceOwnerApp(context.packageName)) return false
-        return freezeWithMode(mgr, admin(context), pkg, getEffectiveMode(context, pkg))
+        val mode = getEffectiveMode(context, pkg)
+        if (mode == FreezeMode.HIDE) {
+            ensureIconCachedBeforeHide(context, pkg)
+        }
+        return freezeWithMode(mgr, admin(context), pkg, mode)
     }
 
     fun unfreeze(context: Context, pkg: String): Boolean {
@@ -794,9 +1034,6 @@ object FreezeManager {
         return unfreezeChecked(mgr, admin(context), pkg)
     }
 
-    /**
-     * 单趟扫描并批量冻结：自动清理已卸载幽灵包、合批停用 IPC、精准返回冻结结果与剩余未冻数。
-     */
     fun freezePackages(context: Context, packages: Collection<String>): FreezeBatchResult {
         val mgr = dpm(context)
         val isDo = mgr.isDeviceOwnerApp(context.packageName)
@@ -823,6 +1060,7 @@ object FreezeManager {
                 LivePkgState.ACTIVE -> {
                     val mode = parseMode(overrides[pkg] as? String) ?: globalMode
                     if (mode == FreezeMode.HIDE) {
+                        ensureIconCachedBeforeHide(context, pkg)
                         if (runCatching { mgr.setApplicationHidden(comp, pkg, true) }.getOrDefault(false)) {
                             newlyFrozen[pkg] = FreezeMode.HIDE
                         } else {
@@ -988,7 +1226,9 @@ object FreezeManager {
         val launchablePkgs = runCatching {
             pm.queryIntentActivities(
                 launcherIntent,
-                PackageManager.MATCH_ALL or PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.MATCH_UNINSTALLED_PACKAGES
+                PackageManager.MATCH_ALL or
+                    PackageManager.MATCH_DISABLED_COMPONENTS or
+                    PackageManager.MATCH_UNINSTALLED_PACKAGES
             ).mapTo(HashSet()) { it.activityInfo.packageName }
         }.getOrElse { HashSet() }
 
