@@ -14,7 +14,7 @@ class FreezeAllTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        // 零包扫描：仅读本地缓存刷新磁贴，杜绝每次下拉通知栏触发 IPC 耗电
+        // 零包扫描：仅读本地缓存刷新磁贴，杜绝下拉控制中心触发 IPC 耗电
         updateTileFromCache()
     }
 

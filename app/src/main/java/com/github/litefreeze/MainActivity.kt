@@ -43,6 +43,7 @@ import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
@@ -50,6 +51,8 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val iconCache = LruCache<String, Drawable>(100)
     private val loadingIcons = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val inFlightPkgs = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val isBatchFreezing = AtomicBoolean(false)
     private val frozenColorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
     private val refreshGen = AtomicInteger(0)
 
@@ -69,7 +72,7 @@ class MainActivity : Activity() {
     private var selectedTag: String = TAG_ALL
     private var useGridView: Boolean = true
     private var isDeviceOwnerActive: Boolean = false
-    private var lastSyncedVersion: Long = -1L
+    private var lastSyncedExternalVersion: Long = -1L
     private var viewToggleMenuItem: MenuItem? = null
 
     private val mainIconRefreshRunnable = Runnable {
@@ -240,9 +243,17 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        // 若在通知栏磁贴执行了冻结，收起通知栏回到本页时立即同步状态
-        if (hasFocus && lastSyncedVersion != FreezeManager.getStateVersion()) {
+        // 仅当通知栏磁贴等外部入口修改了状态时触发同步，避免关闭普通弹窗触发多余重扫
+        if (hasFocus && lastSyncedExternalVersion != FreezeManager.getExternalChangeVersion()) {
             refreshAllData()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            iconCache.evictAll()
         }
     }
 
@@ -317,19 +328,19 @@ class MainActivity : Activity() {
 
     private fun isUiAlive(): Boolean = !isFinishing && !isDestroyed
 
-    // ---------------- 数据刷新（代次防抖 + 单包增量） ----------------
+    // ---------------- 数据刷新（全量 + 单包增量） ----------------
 
     private fun refreshAllData() {
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val isDo = FreezeManager.isDeviceOwner(this)
             val loaded = FreezeManager.loadManagedEntries(this)
-            val ver = FreezeManager.getStateVersion()
+            val extVer = FreezeManager.getExternalChangeVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 isDeviceOwnerActive = isDo
                 allEntries = loaded
-                lastSyncedVersion = ver
+                lastSyncedExternalVersion = extVer
                 updateHeaderAndList()
             }
         }
@@ -339,7 +350,6 @@ class MainActivity : Activity() {
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val updated = FreezeManager.loadSingleEntry(this, pkg)
-            val ver = FreezeManager.getStateVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 val next = allEntries.toMutableList()
@@ -351,8 +361,7 @@ class MainActivity : Activity() {
                 } else {
                     next.add(updated)
                 }
-                allEntries = next.sortedWith(compareBy<AppEntry> { it.isFrozen }.thenBy { it.label.lowercase() })
-                lastSyncedVersion = ver
+                allEntries = next.sortedWith(FreezeManager.ENTRY_COMPARATOR)
                 FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                 updateHeaderAndList()
             }
@@ -489,22 +498,29 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------- 应用操作 ----------------
+    // ---------------- 应用操作（防连点 + 零冗余重扫） ----------------
 
     private fun onAppTapped(item: AppEntry) {
         if (!isDeviceOwnerActive && item.isFrozen) {
             Toast.makeText(this, "尚未激活设备所有者", Toast.LENGTH_SHORT).show()
             return
         }
+        val pkg = item.packageName
+        if (!inFlightPkgs.add(pkg)) return
+
         FreezeManager.ioExecutor.execute {
-            val launched = FreezeManager.launchApp(this, item.packageName)
+            val launched = try {
+                FreezeManager.launchApp(this, pkg)
+            } finally {
+                inFlightPkgs.remove(pkg)
+            }
             mainHandler.post {
                 if (!isUiAlive()) return@post
                 if (!launched) {
                     val msg = if (item.isSystem) "「${item.label}」无启动入口，可长按管理" else "无法启动「${item.label}」"
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
-                refreshSinglePackage(item.packageName)
+                refreshSinglePackage(pkg)
             }
         }
     }
@@ -519,17 +535,38 @@ class MainActivity : Activity() {
             Toast.makeText(this, "当前视图应用均已冻结", Toast.LENGTH_SHORT).show()
             return
         }
+        if (!isBatchFreezing.compareAndSet(false, true)) return
+
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
-            val count = FreezeManager.freezePackages(this, targets)
-            val reloaded = FreezeManager.loadManagedEntries(this)
-            val ver = FreezeManager.getStateVersion()
+            val res = try {
+                FreezeManager.freezePackages(this, targets)
+            } finally {
+                isBatchFreezing.set(false)
+            }
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
-                allEntries = reloaded
-                lastSyncedVersion = ver
+                // 原地增量更新内存列表，避免重扫所有已冻结应用
+                val updated = ArrayList<AppEntry>(allEntries.size)
+                for (entry in allEntries) {
+                    if (entry.packageName in res.prunedDead) continue
+                    val appliedMode = res.newlyFrozenModes[entry.packageName]
+                    updated.add(
+                        when (appliedMode) {
+                            FreezeMode.HIDE -> entry.copy(isHidden = true, isSuspended = false)
+                            FreezeMode.SUSPEND -> entry.copy(isHidden = false, isSuspended = true)
+                            null -> entry
+                        }
+                    )
+                }
+                allEntries = updated.sortedWith(FreezeManager.ENTRY_COMPARATOR)
+                FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                 updateHeaderAndList()
-                Toast.makeText(this, if (count > 0) "已冻结 $count 个应用" else "操作未生效", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    if (res.frozenCount > 0) "已冻结 ${res.frozenCount} 个应用" else "操作未生效",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -539,16 +576,19 @@ class MainActivity : Activity() {
             Toast.makeText(this, "请先激活设备所有者", Toast.LENGTH_SHORT).show()
             return
         }
+        val pkg = entry.packageName
+        if (!inFlightPkgs.add(pkg)) return
+
         FreezeManager.ioExecutor.execute {
-            val ok = if (entry.isFrozen) {
-                FreezeManager.unfreeze(this, entry.packageName)
-            } else {
-                FreezeManager.freeze(this, entry.packageName)
+            val ok = try {
+                if (entry.isFrozen) FreezeManager.unfreeze(this, pkg) else FreezeManager.freeze(this, pkg)
+            } finally {
+                inFlightPkgs.remove(pkg)
             }
             mainHandler.post {
                 if (!isUiAlive()) return@post
                 if (!ok) Toast.makeText(this, "操作失败：${entry.label}", Toast.LENGTH_SHORT).show()
-                refreshSinglePackage(entry.packageName)
+                refreshSinglePackage(pkg)
             }
         }
     }
@@ -832,11 +872,9 @@ class MainActivity : Activity() {
             .setPositiveButton("确定") { _, _ ->
                 FreezeManager.ioExecutor.execute {
                     FreezeManager.removeManagedPackage(this, entry.packageName)
-                    val ver = FreezeManager.getStateVersion()
                     mainHandler.post {
                         if (!isUiAlive()) return@post
                         allEntries = allEntries.filterNot { it.packageName == entry.packageName }
-                        lastSyncedVersion = ver
                         FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                         updateHeaderAndList()
                     }
@@ -854,7 +892,7 @@ class MainActivity : Activity() {
             val initialManaged = FreezeManager.getManagedPackages(this)
             val allApps = FreezeManager.loadPickerApps(this)
             val comparator = compareByDescending<PickerApp> { it.packageName in initialManaged }
-                .thenBy { it.label.lowercase() }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label }
             val userApps = allApps.filter { !it.isSystem }.sortedWith(comparator)
             val systemApps = allApps.filter { it.isSystem }.sortedWith(comparator)
             val launchableSystemCount = systemApps.count { it.isLaunchable }
@@ -1015,7 +1053,7 @@ class MainActivity : Activity() {
                         }
                         if (!passMode) return@filter false
                         if (query.isEmpty()) true
-                        else app.label.lowercase().contains(query) || app.packageName.lowercase().contains(query)
+                        else app.label.contains(query, ignoreCase = true) || app.packageName.contains(query, ignoreCase = true)
                     }
 
                     dialogRef?.setTitle("添加应用（已选 ${draftSelected.size}）")
@@ -1059,14 +1097,15 @@ class MainActivity : Activity() {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                     override fun afterTextChanged(s: Editable?) {
-                        query = s?.toString()?.trim()?.lowercase().orEmpty()
+                        query = s?.toString()?.trim().orEmpty()
                         updatePickerState()
                     }
                 })
 
+                val listHeight = (resources.displayMetrics.heightPixels * 0.48f).toInt().coerceIn(dp(220), dp(420))
                 container.addView(tabRow)
                 container.addView(filterRow)
-                container.addView(appListView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(380)))
+                container.addView(appListView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, listHeight))
                 container.addView(freezeNowCheck)
 
                 val dialog = AlertDialog.Builder(this)

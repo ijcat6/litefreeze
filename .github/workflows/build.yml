@@ -7,15 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: '自定义版本号（留空则自动生成，如 1.1.0.r5）'
+        description: '自定义版本号（留空则更新 latest，如 1.2.0.r10）'
         required: false
         default: ''
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  BASE_VERSION: '1.1.0'
+  BASE_VERSION: '1.2.0'
 
 jobs:
   build:
@@ -40,23 +44,31 @@ jobs:
 
       - name: Resolve Version
         id: ver
+        env:
+          INPUT_VER: ${{ inputs.version_name }}
         run: |
           REV=$(git rev-list --count HEAD)
-          if [ -n "${{ inputs.version_name }}" ]; then
-            VNAME="${{ inputs.version_name }}"
-            VNAME="${VNAME#v}"
+          if [ -n "$INPUT_VER" ]; then
+            VNAME="${INPUT_VER#v}"
+            RELEASE_TAG="v${VNAME}"
+            IS_ROLLING="false"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VNAME="${GITHUB_REF#refs/tags/v}"
+            RELEASE_TAG="v${VNAME}"
+            IS_ROLLING="false"
           else
             VNAME="${BASE_VERSION}.r${REV}"
+            RELEASE_TAG="latest"
+            IS_ROLLING="true"
           fi
-          TAG="v${VNAME}"
+
           echo "code=${REV}" >> "$GITHUB_OUTPUT"
           echo "name=${VNAME}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved Version: ${TAG} (versionCode=${REV})"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_rolling=${IS_ROLLING}" >> "$GITHUB_OUTPUT"
+          echo "Version: v${VNAME} (code=${REV}, release=${RELEASE_TAG})"
 
-      - name: Build Signed Release APK
+      - name: Build & Verify Release APK
         id: build
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.KEYSTORE }}
@@ -93,35 +105,60 @@ jobs:
           mkdir -p dist
           OUT_APK="dist/${APK_NAME}"
           cp "$RAW_APK" "$OUT_APK"
-          rm -f "${RUNNER_TEMP}/release.jks"
+
+          if [ "$SIGNED" = "true" ]; then
+            BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
+            "${BUILD_TOOLS}/apksigner" verify --print-certs "$OUT_APK"
+          fi
 
           APK_SIZE=$(du -h "$OUT_APK" | cut -f1)
+          APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
           echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT_APK"
 
-      - name: Publish Release (Direct APK Download)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: LiteFreeze ${{ steps.ver.outputs.tag }}
-          files: ${{ steps.build.outputs.apk_path }}
-          generate_release_notes: true
+      - name: Clean Temporary Keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
 
-      - name: Write Direct Download Link to Summary
+      - name: Publish Direct APK Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.release_tag }}
+          IS_ROLLING: ${{ steps.ver.outputs.is_rolling }}
+          VNAME: ${{ steps.ver.outputs.name }}
+          OUT_APK: ${{ steps.build.outputs.apk_path }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          APK_SIZE: ${{ steps.build.outputs.apk_size }}
+          APK_SHA256: ${{ steps.build.outputs.apk_sha256 }}
         run: |
-          DL_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/${{ steps.build.outputs.apk_name }}"
-          {
-            echo "### LiteFreeze ${{ steps.ver.outputs.tag }} 编译完成"
-            echo ""
-            echo "- **文件名称**：\`${{ steps.build.outputs.apk_name }}\`（${{ steps.build.outputs.apk_size }}）"
-            echo "- **直接下载 APK（免解压）**：[点击下载 ${{ steps.build.outputs.apk_name }}](${DL_URL})"
-          } >> "$GITHUB_STEP_SUMMARY"
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          NOTES=$(printf '**版本**：`v%s`（commit `%s`）\n**变更**：%s\n**文件**：`%s`（%s）\n**SHA-256**：`%s`' \
+            "$VNAME" "$SHORT_SHA" "$COMMIT_MSG" "$APK_NAME" "$APK_SIZE" "$APK_SHA256")
 
-      - name: Upload Artifact Backup
-        uses: actions/upload-artifact@v4
-        with:
-          name: LiteFreeze-v${{ steps.ver.outputs.name }}
-          path: ${{ steps.build.outputs.apk_path }}
-          retention-days: 30
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$IS_ROLLING" = "true" ]; then
+              gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | while IFS= read -r asset; do
+                [ -n "$asset" ] && gh release delete-asset "$RELEASE_TAG" "$asset" -y || true
+              done
+            fi
+            gh release upload "$RELEASE_TAG" "$OUT_APK" --clobber
+            gh release edit "$RELEASE_TAG" --title "LiteFreeze v${VNAME}" --notes "$NOTES" --latest
+          else
+            gh release create "$RELEASE_TAG" "$OUT_APK" \
+              --title "LiteFreeze v${VNAME}" \
+              --target "$GITHUB_SHA" \
+              --notes "$NOTES" \
+              --latest
+          fi
+
+          DL_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/${APK_NAME}"
+          {
+            echo "### LiteFreeze v${VNAME} 编译完成"
+            echo ""
+            echo "- **直接下载 APK**：[${APK_NAME}](${DL_URL})（${APK_SIZE}）"
+            echo "- **SHA-256**：\`${APK_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
