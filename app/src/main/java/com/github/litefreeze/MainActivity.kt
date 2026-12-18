@@ -69,6 +69,7 @@ class MainActivity : Activity() {
     private var selectedTag: String = TAG_ALL
     private var useGridView: Boolean = true
     private var isDeviceOwnerActive: Boolean = false
+    private var lastSyncedVersion: Long = -1L
     private var viewToggleMenuItem: MenuItem? = null
 
     private val mainIconRefreshRunnable = Runnable {
@@ -80,6 +81,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         useGridView = FreezeManager.isGridView(this)
+        selectedTag = savedInstanceState?.getString(STATE_SELECTED_TAG) ?: TAG_ALL
         title = "LiteFreeze"
 
         val overlayRoot = FrameLayout(this).apply {
@@ -97,7 +99,6 @@ class MainActivity : Activity() {
             )
         }
 
-        // 仅未激活 DO 时显示红色激活提示，激活后彻底隐藏
         inactiveBanner = TextView(this).apply {
             setBackgroundColor(Color.parseColor("#B71C1C"))
             setTextColor(Color.WHITE)
@@ -114,7 +115,6 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
-        // 紧凑型标签条（无分类标签时自动隐藏）
         tagBarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -164,7 +164,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
-        // 紧凑单行列表（可随时切换）
+        // 紧凑单行列表
         listAdapter = CompactListAdapter()
         listView = ListView(this).apply {
             clipToPadding = false
@@ -186,7 +186,6 @@ class MainActivity : Activity() {
 
         overlayRoot.addView(contentCol)
 
-        // 右下角单手悬浮冻结胶囊
         fabFreeze = TextView(this).apply {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -211,7 +210,6 @@ class MainActivity : Activity() {
             }
         )
 
-        // 适配全面屏底部手势导航栏
         overlayRoot.setOnApplyWindowInsetsListener { _, insets ->
             val bottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 insets.getInsets(WindowInsets.Type.systemBars()).bottom
@@ -230,9 +228,22 @@ class MainActivity : Activity() {
         setContentView(overlayRoot)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_SELECTED_TAG, selectedTag)
+    }
+
     override fun onResume() {
         super.onResume()
         refreshAllData()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 若在通知栏磁贴执行了冻结，收起通知栏回到本页时立即同步状态
+        if (hasFocus && lastSyncedVersion != FreezeManager.getStateVersion()) {
+            refreshAllData()
+        }
     }
 
     override fun onDestroy() {
@@ -313,10 +324,12 @@ class MainActivity : Activity() {
         FreezeManager.ioExecutor.execute {
             val isDo = FreezeManager.isDeviceOwner(this)
             val loaded = FreezeManager.loadManagedEntries(this)
+            val ver = FreezeManager.getStateVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 isDeviceOwnerActive = isDo
                 allEntries = loaded
+                lastSyncedVersion = ver
                 updateHeaderAndList()
             }
         }
@@ -326,6 +339,7 @@ class MainActivity : Activity() {
         val gen = refreshGen.incrementAndGet()
         FreezeManager.ioExecutor.execute {
             val updated = FreezeManager.loadSingleEntry(this, pkg)
+            val ver = FreezeManager.getStateVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 val next = allEntries.toMutableList()
@@ -338,6 +352,7 @@ class MainActivity : Activity() {
                     next.add(updated)
                 }
                 allEntries = next.sortedWith(compareBy<AppEntry> { it.isFrozen }.thenBy { it.label.lowercase() })
+                lastSyncedVersion = ver
                 FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                 updateHeaderAndList()
             }
@@ -459,10 +474,7 @@ class MainActivity : Activity() {
             }
             background = GradientDrawable().apply {
                 cornerRadius = dp(13).toFloat()
-                setColor(
-                    if (isSelected) Color.parseColor("#1565C0")
-                    else Color.parseColor("#22888888")
-                )
+                setColor(if (isSelected) Color.parseColor("#1565C0") else Color.parseColor("#22888888"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -511,9 +523,11 @@ class MainActivity : Activity() {
         FreezeManager.ioExecutor.execute {
             val count = FreezeManager.freezePackages(this, targets)
             val reloaded = FreezeManager.loadManagedEntries(this)
+            val ver = FreezeManager.getStateVersion()
             mainHandler.post {
                 if (!isUiAlive() || gen != refreshGen.get()) return@post
                 allEntries = reloaded
+                lastSyncedVersion = ver
                 updateHeaderAndList()
                 Toast.makeText(this, if (count > 0) "已冻结 $count 个应用" else "操作未生效", Toast.LENGTH_SHORT).show()
             }
@@ -533,15 +547,13 @@ class MainActivity : Activity() {
             }
             mainHandler.post {
                 if (!isUiAlive()) return@post
-                if (!ok) {
-                    Toast.makeText(this, "操作失败：${entry.label}", Toast.LENGTH_SHORT).show()
-                }
+                if (!ok) Toast.makeText(this, "操作失败：${entry.label}", Toast.LENGTH_SHORT).show()
                 refreshSinglePackage(entry.packageName)
             }
         }
     }
 
-    // ---------------- JSON 导入 / 导出流程 ----------------
+    // ---------------- JSON 导入 / 导出 ----------------
 
     private fun showConfigBackupDialog() {
         val options = arrayOf(
@@ -582,7 +594,6 @@ class MainActivity : Activity() {
     private fun launchImportFilePicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            // 使用 */* 搭配 EXTRA_MIME_TYPES，避免部分文件管理器无法选中 .json 文件
             type = "*/*"
             putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
         }
@@ -671,7 +682,10 @@ class MainActivity : Activity() {
     private fun showImportConfirmDialog(config: ParsedConfig) {
         val modeInfo = config.globalMode?.shortName ?: "保持现状"
         val summary = buildString {
-            append("识别到 ${config.apps.size} 个应用、${config.tags.size} 个标签")
+            append("识别到 ${config.apps.size} 个应用、${config.tags.size} 个分组标签")
+            if (config.modeOverrideCount > 0) {
+                append("、${config.modeOverrideCount} 个独立模式")
+            }
             append("\n默认冻结模式：$modeInfo")
             append("\n\n• 合并导入：保留现有列表，追加或更新导入项")
             append("\n• 覆盖导入：以配置为准，移出项自动安全解冻")
@@ -773,37 +787,42 @@ class MainActivity : Activity() {
     }
 
     private fun showPerAppTagDialog(entry: AppEntry) {
-        val tags = FreezeManager.getAllTags(this)
-        val items = ArrayList<String>(tags.size + 2).apply {
-            addAll(tags)
-            add("+ 新建标签…")
-            add("清除标签")
-        }
-        val currentIndex = if (entry.tag.isEmpty()) -1 else tags.indexOf(entry.tag)
+        FreezeManager.ioExecutor.execute {
+            val tags = FreezeManager.getAllTags(this)
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                val items = ArrayList<String>(tags.size + 2).apply {
+                    addAll(tags)
+                    add("+ 新建标签…")
+                    add("清除标签")
+                }
+                val currentIndex = if (entry.tag.isEmpty()) -1 else tags.indexOf(entry.tag)
 
-        AlertDialog.Builder(this)
-            .setTitle("为「${entry.label}」设置标签")
-            .setSingleChoiceItems(items.toTypedArray(), currentIndex) { dialog, which ->
-                dialog.dismiss()
-                when {
-                    which < tags.size -> {
-                        FreezeManager.setAppTag(this, entry.packageName, tags[which])
-                        refreshSinglePackage(entry.packageName)
-                    }
-                    which == tags.size -> {
-                        showCreateTagDialog { createdTag ->
-                            FreezeManager.setAppTag(this, entry.packageName, createdTag)
-                            refreshSinglePackage(entry.packageName)
+                AlertDialog.Builder(this)
+                    .setTitle("为「${entry.label}」设置标签")
+                    .setSingleChoiceItems(items.toTypedArray(), currentIndex) { dialog, which ->
+                        dialog.dismiss()
+                        when {
+                            which < tags.size -> updateAppTagAsync(entry.packageName, tags[which])
+                            which == tags.size -> showCreateTagDialog { created ->
+                                updateAppTagAsync(entry.packageName, created)
+                            }
+                            else -> updateAppTagAsync(entry.packageName, "")
                         }
                     }
-                    else -> {
-                        FreezeManager.setAppTag(this, entry.packageName, "")
-                        refreshSinglePackage(entry.packageName)
-                    }
-                }
+                    .setNegativeButton("取消", null)
+                    .show()
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
+    }
+
+    private fun updateAppTagAsync(pkg: String, tag: String) {
+        FreezeManager.ioExecutor.execute {
+            FreezeManager.setAppTag(this, pkg, tag)
+            mainHandler.post {
+                if (isUiAlive()) refreshSinglePackage(pkg)
+            }
+        }
     }
 
     private fun confirmRemoveEntry(entry: AppEntry) {
@@ -813,9 +832,11 @@ class MainActivity : Activity() {
             .setPositiveButton("确定") { _, _ ->
                 FreezeManager.ioExecutor.execute {
                     FreezeManager.removeManagedPackage(this, entry.packageName)
+                    val ver = FreezeManager.getStateVersion()
                     mainHandler.post {
                         if (!isUiAlive()) return@post
                         allEntries = allEntries.filterNot { it.packageName == entry.packageName }
+                        lastSyncedVersion = ver
                         FreezeManager.updateCachedUnfrozenCount(this, allEntries.count { !it.isFrozen })
                         updateHeaderAndList()
                     }
@@ -825,7 +846,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 添加应用弹窗（图标 + 已选置顶 + 系统过滤 + 草稿提交） ----------------
+    // ---------------- 添加应用弹窗 ----------------
 
     private fun showAddAppsDialog() {
         Toast.makeText(this, "正在扫描应用…", Toast.LENGTH_SHORT).show()
@@ -836,6 +857,7 @@ class MainActivity : Activity() {
                 .thenBy { it.label.lowercase() }
             val userApps = allApps.filter { !it.isSystem }.sortedWith(comparator)
             val systemApps = allApps.filter { it.isSystem }.sortedWith(comparator)
+            val launchableSystemCount = systemApps.count { it.isLaunchable }
             val appByPkg = allApps.associateBy { it.packageName }
 
             mainHandler.post {
@@ -853,7 +875,6 @@ class MainActivity : Activity() {
                     setPadding(dp(12), dp(8), dp(12), dp(2))
                 }
 
-                // 顶部：第三方 / 系统 切换
                 val tabRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, 0, 0, dp(6))
@@ -874,7 +895,6 @@ class MainActivity : Activity() {
                 )
                 tabRow.addView(sysTabBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-                // 搜索框 + 快捷过滤胶囊
                 val filterRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -963,7 +983,6 @@ class MainActivity : Activity() {
                     }
                 }
 
-                // 底部选项：新增应用保存后立即冻结
                 val freezeNowCheck = CheckBox(this).apply {
                     text = "新增应用保存后立即冻结"
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -980,7 +999,7 @@ class MainActivity : Activity() {
                     stylePickerTab(sysTabBtn, showingSystem)
 
                     if (showingSystem) {
-                        filterChip.text = if (onlyLaunchableSystem) "仅带图标" else "全部系统"
+                        filterChip.text = if (onlyLaunchableSystem) "仅带图标($launchableSystemCount)" else "全部系统"
                         styleToggleChip(filterChip, onlyLaunchableSystem)
                     } else {
                         filterChip.text = "仅看已选"
@@ -1060,7 +1079,7 @@ class MainActivity : Activity() {
                         val toRemove = initialManaged.filterNot { it in draftSelected }
                         if (toAdd.isEmpty() && toRemove.isEmpty()) return@setPositiveButton
 
-                        val autoTag = if (selectedTag != TAG_ALL && selectedTag != TAG_UNTAGGED) selectedTag else null
+                        val activeTag = if (selectedTag != TAG_ALL && selectedTag != TAG_UNTAGGED) selectedTag else null
                         val shouldFreeze = isDeviceOwnerActive && freezeNowCheck.isChecked
 
                         FreezeManager.ioExecutor.execute {
@@ -1068,7 +1087,7 @@ class MainActivity : Activity() {
                                 context = this,
                                 toAdd = toAdd,
                                 toRemove = toRemove,
-                                defaultTagForUserApps = autoTag,
+                                activeTagScope = activeTag,
                                 freezeAdded = shouldFreeze
                             )
                             mainHandler.post {
@@ -1135,27 +1154,42 @@ class MainActivity : Activity() {
     }
 
     private fun showTagManagerDialog() {
-        val tags = FreezeManager.getAllTags(this)
-        AlertDialog.Builder(this)
-            .setTitle("管理标签（点击重命名或删除）")
-            .setItems(tags.toTypedArray()) { _, which ->
-                val target = tags[which]
-                AlertDialog.Builder(this)
-                    .setTitle("标签「$target」")
-                    .setItems(arrayOf("重命名标签", "删除标签（仅清除归类）")) { _, action ->
-                        if (action == 0) {
-                            showRenameTagDialog(target)
-                        } else {
-                            FreezeManager.deleteTag(this, target)
-                            if (selectedTag == target) selectedTag = TAG_ALL
-                            refreshAllData()
-                        }
+        FreezeManager.ioExecutor.execute {
+            val tags = FreezeManager.getAllTags(this)
+            mainHandler.post {
+                if (!isUiAlive()) return@post
+                val builder = AlertDialog.Builder(this)
+                    .setTitle("管理标签")
+                    .setNeutralButton("+ 新建标签") { _, _ -> showCreateTagDialog { refreshAllData() } }
+                    .setPositiveButton("关闭", null)
+
+                if (tags.isEmpty()) {
+                    builder.setMessage("暂无自定义标签，点击左下角新建。")
+                } else {
+                    builder.setItems(tags.toTypedArray()) { _, which ->
+                        val target = tags[which]
+                        AlertDialog.Builder(this)
+                            .setTitle("标签「$target」")
+                            .setItems(arrayOf("重命名标签", "删除标签（仅清除归类）")) { _, action ->
+                                if (action == 0) {
+                                    showRenameTagDialog(target)
+                                } else {
+                                    FreezeManager.ioExecutor.execute {
+                                        FreezeManager.deleteTag(this, target)
+                                        mainHandler.post {
+                                            if (!isUiAlive()) return@post
+                                            if (selectedTag == target) selectedTag = TAG_ALL
+                                            refreshAllData()
+                                        }
+                                    }
+                                }
+                            }
+                            .show()
                     }
-                    .show()
+                }
+                builder.show()
             }
-            .setNeutralButton("+ 新建标签") { _, _ -> showCreateTagDialog { refreshAllData() } }
-            .setPositiveButton("关闭", null)
-            .show()
+        }
     }
 
     private fun showCreateTagDialog(onCreated: (String) -> Unit) {
@@ -1172,9 +1206,12 @@ class MainActivity : Activity() {
             .setView(box)
             .setPositiveButton("创建") { _, _ ->
                 val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
+                if (name.isEmpty()) return@setPositiveButton
+                FreezeManager.ioExecutor.execute {
                     FreezeManager.addCustomTag(this, name)
-                    onCreated(name)
+                    mainHandler.post {
+                        if (isUiAlive()) onCreated(name)
+                    }
                 }
             }
             .setNegativeButton("取消", null)
@@ -1196,9 +1233,16 @@ class MainActivity : Activity() {
             .setView(box)
             .setPositiveButton("保存") { _, _ ->
                 val newName = input.text.toString().trim()
-                if (FreezeManager.renameTag(this, oldTag, newName)) {
-                    if (selectedTag == oldTag) selectedTag = newName
-                    refreshAllData()
+                if (newName.isEmpty() || newName == oldTag) return@setPositiveButton
+                FreezeManager.ioExecutor.execute {
+                    val renamed = FreezeManager.renameTag(this, oldTag, newName)
+                    mainHandler.post {
+                        if (!isUiAlive()) return@post
+                        if (renamed) {
+                            if (selectedTag == oldTag) selectedTag = newName
+                            refreshAllData()
+                        }
+                    }
                 }
             }
             .setNegativeButton("取消", null)
@@ -1227,7 +1271,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ---------------- 图标加载（有界缓存 + 去重 + 防抖合批刷新） ----------------
+    // ---------------- 图标加载（支持已隐藏包 + 有界缓存 + 防抖合批） ----------------
 
     private fun bindIcon(
         iconView: ImageView,
@@ -1249,7 +1293,7 @@ class MainActivity : Activity() {
         if (loadingIcons.add(pkg)) {
             FreezeManager.ioExecutor.execute {
                 val drawable = try {
-                    runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+                    FreezeManager.loadAppIcon(this, pkg)
                 } finally {
                     loadingIcons.remove(pkg)
                 }
@@ -1260,7 +1304,6 @@ class MainActivity : Activity() {
                         if (iconView.tag == pkg) {
                             iconView.setImageDrawable(drawable)
                         } else {
-                            // 视图复用期间已滚动：合并 60ms 内的刷新，避免高频全表重绘
                             mainHandler.removeCallbacks(refreshRunnable)
                             mainHandler.postDelayed(refreshRunnable, 60L)
                         }
@@ -1494,6 +1537,7 @@ class MainActivity : Activity() {
         private const val REQ_EXPORT_JSON = 1001
         private const val REQ_IMPORT_JSON = 1002
 
+        private const val STATE_SELECTED_TAG = "selected_tag"
         private const val TAG_ALL = "__ALL__"
         private const val TAG_UNTAGGED = "__UNTAGGED__"
     }
