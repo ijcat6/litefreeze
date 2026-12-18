@@ -35,6 +35,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.Toolbar
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -55,6 +56,8 @@ class MainActivity : Activity() {
     private val isBatchFreezing = AtomicBoolean(false)
     private val refreshGen = AtomicInteger(0)
 
+    private lateinit var headerContainer: LinearLayout
+    private lateinit var toolbar: Toolbar
     private lateinit var inactiveBanner: TextView
     private lateinit var tagScrollView: HorizontalScrollView
     private lateinit var tagBarContainer: LinearLayout
@@ -73,7 +76,7 @@ class MainActivity : Activity() {
     private var useGridView: Boolean = true
     private var isDeviceOwnerActive: Boolean = false
     private var lastSyncedExternalVersion: Long = -1L
-    private var iconSizePx: Int = 112
+    private var iconSizePx: Int = 96
     private var viewToggleMenuItem: MenuItem? = null
     private var activePickerRefresh: Runnable? = null
 
@@ -87,8 +90,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         useGridView = FreezeManager.isGridView(applicationContext)
         selectedTag = savedInstanceState?.getString(STATE_SELECTED_TAG) ?: TAG_ALL
-        iconSizePx = dp(42).coerceIn(72, 128)
-        title = "LiteFreeze"
+        iconSizePx = dp(40).coerceIn(72, 112)
 
         val overlayRoot = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -104,6 +106,37 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+
+        // 自托管原生 Toolbar：彻底解决 Android 15/16 强制 Edge-to-Edge 下传统 ActionBar 遮挡内容区的问题
+        val actionBarHeight = resolveActionBarSize()
+        headerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        toolbar = Toolbar(this).apply {
+            title = "LiteFreeze"
+            minimumHeight = actionBarHeight
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                actionBarHeight
+            )
+        }
+        val headerDivider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#24888888"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1).coerceAtLeast(1)
+            )
+        }
+        headerContainer.addView(toolbar)
+        headerContainer.addView(headerDivider)
+        contentCol.addView(
+            headerContainer,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        setActionBar(toolbar)
 
         inactiveBanner = TextView(this).apply {
             setBackgroundColor(Color.parseColor("#B71C1C"))
@@ -216,23 +249,56 @@ class MainActivity : Activity() {
             }
         )
 
+        // 统一处理四边状态栏、导航栏与挖孔安全区（Android 10～16+ 全部对齐）
         overlayRoot.setOnApplyWindowInsetsListener { _, insets ->
-            val bottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                insets.getInsets(WindowInsets.Type.systemBars()).bottom
-            } else {
-                @Suppress("DEPRECATION")
-                insets.systemWindowInsetBottom
-            }
+            val bounds = extractInsets(insets)
+            val leftInset = bounds[0]
+            val topInset = bounds[1]
+            val rightInset = bounds[2]
+            val bottomInset = bounds[3]
+
+            headerContainer.setPadding(leftInset, topInset, rightInset, 0)
+            inactiveBanner.setPadding(leftInset + dp(14), dp(10), rightInset + dp(14), dp(10))
+            tagBarContainer.setPadding(leftInset + dp(8), dp(6), rightInset + dp(8), dp(4))
             val listBottomPad = bottomInset + dp(70)
-            gridView.setPadding(dp(4), dp(4), dp(4), listBottomPad)
-            listView.setPadding(0, 0, 0, listBottomPad)
-            (fabFreeze.layoutParams as FrameLayout.LayoutParams).bottomMargin = bottomInset + dp(14)
+            gridView.setPadding(leftInset + dp(4), dp(4), rightInset + dp(4), listBottomPad)
+            listView.setPadding(leftInset, 0, rightInset, listBottomPad)
+            (fabFreeze.layoutParams as FrameLayout.LayoutParams).apply {
+                rightMargin = rightInset + dp(14)
+                bottomMargin = bottomInset + dp(14)
+            }
             fabFreeze.requestLayout()
-            insets
+            consumeInsets(insets)
         }
 
         setContentView(overlayRoot)
+        overlayRoot.requestApplyInsets()
     }
+
+    @Suppress("DEPRECATION")
+    private fun extractInsets(insets: WindowInsets): IntArray {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            intArrayOf(bars.left, bars.top, bars.right, bars.bottom)
+        } else {
+            intArrayOf(
+                insets.systemWindowInsetLeft,
+                insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight,
+                insets.systemWindowInsetBottom
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun consumeInsets(insets: WindowInsets): WindowInsets =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsets.CONSUMED
+        } else {
+            insets.consumeSystemWindowInsets()
+        }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -382,11 +448,13 @@ class MainActivity : Activity() {
 
     private fun updateHeaderAndList() {
         val totalUnfrozen = allEntries.count { !it.isFrozen }
-        title = if (totalUnfrozen > 0) {
+        val newTitle = if (totalUnfrozen > 0) {
             "LiteFreeze · 运行 $totalUnfrozen"
         } else {
             "LiteFreeze (${allEntries.size})"
         }
+        title = newTitle
+        toolbar.title = newTitle
 
         if (isDeviceOwnerActive) {
             inactiveBanner.visibility = View.GONE
@@ -1144,7 +1212,7 @@ class MainActivity : Activity() {
                     }
                 })
 
-                val listHeight = (resources.displayMetrics.heightPixels * 0.48f).toInt().coerceIn(dp(220), dp(420))
+                val listHeight = (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceIn(dp(200), dp(380))
                 container.addView(tabRow)
                 container.addView(filterRow)
                 container.addView(appListView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, listHeight))
@@ -1455,7 +1523,7 @@ class MainActivity : Activity() {
                 }
 
                 lv.adapter = tagAdapter
-                val listHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceIn(dp(180), dp(400))
+                val listHeight = (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceIn(dp(180), dp(380))
                 val container = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     addView(hintTv)
@@ -1798,6 +1866,15 @@ class MainActivity : Activity() {
             ?.setPrimaryClip(ClipData.newPlainText(label, text))
     }
 
+    private fun resolveActionBarSize(): Int {
+        val typed = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.actionBarSize, typed, true)) {
+            TypedValue.complexToDimensionPixelSize(typed.data, resources.displayMetrics)
+        } else {
+            dp(52)
+        }
+    }
+
     private fun resolvePrimaryTextColor(): Int {
         val typed = TypedValue()
         return if (theme.resolveAttribute(android.R.attr.textColorPrimary, typed, true)) {
@@ -1842,7 +1919,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val GRID_COLUMNS = 5
-        private const val MAX_ICON_CACHE_BYTES = 6 * 1024 * 1024
+        private const val MAX_ICON_CACHE_BYTES = 5 * 1024 * 1024
         private const val MAX_CONFIG_BYTES = 2 * 1024 * 1024
 
         private const val MENU_TOGGLE_VIEW = 1

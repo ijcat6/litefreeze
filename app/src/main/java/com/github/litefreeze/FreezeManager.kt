@@ -116,7 +116,7 @@ object FreezeManager {
     private const val KEY_CACHED_IS_DO = "cached_is_device_owner"
 
     private const val CONFIG_VERSION = 2
-    private const val DEFAULT_ICON_PX = 112
+    private const val DEFAULT_ICON_PX = 96
     private const val ICON_EXT = ".webp"
     private val DEFAULT_TAGS = listOf("低频", "购物", "社交", "系统")
 
@@ -1193,17 +1193,10 @@ object FreezeManager {
         val info = runCatching {
             pm.getApplicationInfo(pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
         }.getOrNull()
-        if (info == null) {
-            if (isDo) pruneDeadPackages(context, listOf(pkg))
-            return null
-        }
 
         val hidden = if (isDo) isHiddenSafe(mgr, comp, pkg) else false
         val installed = (info.flags and ApplicationInfo.FLAG_INSTALLED) != 0
-        if (!installed && !hidden) {
-            if (isDo) pruneDeadPackages(context, listOf(pkg))
-            return null
-        }
+
         val suspended = if (isDo && !hidden) isSuspendedSafe(mgr, comp, pkg) else false
 
         val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
@@ -1264,9 +1257,7 @@ object FreezeManager {
         if (deadPkgs.isNotEmpty()) {
             pruneDeadPackages(context, deadPkgs)
         }
-        pruneOrphanDiskIconsOnce(context, getManagedPackages(context))
-        updateCachedUnfrozenCount(context, unfrozenCount)
-        return result.sortedWith(ENTRY_COMPARATOR)
+
     }
 
     @Suppress("DEPRECATION")
